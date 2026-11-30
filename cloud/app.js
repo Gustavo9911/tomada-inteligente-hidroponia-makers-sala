@@ -16,7 +16,7 @@
   function setClass(id, className, enabled) { const element = $(id); if (element) element.classList.toggle(className, enabled); }
   const state = { config: null, authenticated: false, refreshTimer: 0,
     bleDevice: null, bleStatus: null, bleCommand: null, bleAck: null, bleSchedule: null, bleLive: null, bleReading: false, bleKey: '', bleRev: null, bleData: null, bleFailures: 0, bleWanted: false, bleReconnecting: false, bleConnected: false, bleRefreshTimer: 0,
-    lastPayload: null, schedulesDirty: false, pendingScheduleCommandId: null, busy: false, toastTimer: 0 };
+    lastPayload: null, lastPayloadSource: 'cloud', schedulesDirty: false, pendingScheduleCommandId: null, busy: false, toastTimer: 0 };
 
   function toast(message, error = false) {
     const el = $('toast'); if (!el) return; el.textContent = message; el.classList.toggle('error', error); el.classList.add('visible');
@@ -155,7 +155,10 @@
   // Hora do ESP32 agora (segundos do dia), estimada a partir do último estado recebido; null se sem comunicação recente.
   function deviceSeconds() {
     const payload = state.lastPayload; if (!payload) return null;
+    if (state.lastPayloadSource === 'ble' && !state.bleConnected) return null;
     const device = payload.device || payload;
+    // Não calcule a fila com uma hora antiga ou inválida da placa.
+    if (device.timeSynced === false) return null;
     const match = /(\d{2}):(\d{2}):(\d{2})\s*$/.exec(device.now || '');
     if (!match) return null;
     const receivedAt = payload.lastSeen || payload.last_seen || device.updatedAt || device.updated_at;
@@ -169,6 +172,10 @@
     if (!box) { box = document.createElement('div'); box.id = 'queueSummary'; box.className = 'queue-summary'; rowsRoot.before(box); }
     const device = state.lastPayload ? (state.lastPayload.device || state.lastPayload) : {};
     const now = deviceSeconds();
+    const lastSeen = state.lastPayload && (state.lastPayload.lastSeen || state.lastPayload.last_seen || device.updatedAt || device.updated_at);
+    const age = lastSeen ? Date.now() - new Date(lastSeen).getTime() : Infinity;
+    const connected = state.lastPayloadSource === 'ble' ? state.bleConnected : (age >= 0 && age < 45000);
+    const waitingForClock = connected && device.timeSynced === false;
     const mode = deviceMode(device);
     const items = [...rowsRoot.querySelectorAll('.schedule-row')].map((row, index) => {
       const startText = row.querySelector('input[name^="start"]').value, stopText = row.querySelector('input[name^="stop"]').value;
@@ -177,7 +184,7 @@
       const valid = Boolean(startText && stopText && start !== stop);
       const item = { row, index, name: `Período ${String(index + 1).padStart(2, '0')}`, startText, stopText, start, stop, enabled, valid, status: 'off', label: 'Desativado', remaining: 0, delta: Infinity };
       if (!enabled || !valid) return item;
-      if (now === null) { item.status = 'wait'; item.label = 'Aguardando ESP32'; return item; }
+      if (now === null) { item.status = 'wait'; item.label = waitingForClock ? 'Aguardando relógio' : 'Aguardando ESP32'; return item; }
       if (mode !== 'auto') { item.status = 'paused'; item.label = 'Fila parada'; return item; }
       const inWindow = start < stop ? (now >= start && now < stop) : (now >= start || now < stop);
       if (inWindow) {
@@ -214,6 +221,7 @@
     let title = '', text = '', tone = '';
     if (halted && now === null) { title = 'Placa desligada'; text = 'A ESP32 está em modo economia e o relé está desativado. Para ligar de novo, aperte o botão EN/RESET da placa ou desligue e ligue a energia.'; tone = 'warn'; }
     else if (!hasData) { title = 'Aguardando a ESP32'; text = 'Ainda não chegou nenhum estado do dispositivo. Quando ela se conectar, o que está acontecendo aparece aqui.'; tone = 'warn'; }
+    else if (now === null && waitingForClock) { title = 'Conectado · horário não sincronizado'; text = `A ESP32 está conectada, mas ainda não sincronizou o relógio. A fila automática não pode confirmar nem executar horários até a sincronização. Último modo: ${modeLabel}.`; tone = 'warn'; }
     else if (now === null) { title = 'Sem comunicação recente'; text = `Último modo conhecido: ${modeLabel}. Não dá para confirmar o que está rodando agora.`; tone = 'warn'; }
     else if (mode === 'off') { title = 'Sistema desligado'; text = 'Tudo parado: bomba desligada e fila pausada. Toque em Ligar para liberar o modo Automático.'; }
     else if (mode === 'on') {
@@ -240,7 +248,8 @@
     box.className = 'queue-summary';
     if (!items.length) return;
     const line = value => { const div = document.createElement('div'); div.textContent = value; box.append(div); };
-    if (!hasData || now === null) { box.classList.add('warn'); line(active.length ? 'Sem comunicação recente com a ESP32: não dá para confirmar qual horário está rodando agora.' : 'Nenhum horário ativo na fila.'); }
+    if (!hasData || (now === null && !waitingForClock)) { box.classList.add('warn'); line(active.length ? 'Sem comunicação recente com a ESP32: não dá para confirmar qual horário está rodando agora.' : 'Nenhum horário ativo na fila.'); }
+    else if (waitingForClock) { box.classList.add('warn'); line('ESP32 conectada, mas sem horário sincronizado. A fila não executa até o relógio ser sincronizado.'); }
     else if (!active.length) { line('Nenhum horário ativo na fila.'); }
     else if (mode !== 'auto') { box.classList.add('warn'); line(mode === 'off' ? 'Sistema desligado: a fila está parada.' : 'Sistema ligado em modo manual: a fila está parada. Toque em Automático para iniciar.'); line(`${active.length} ${active.length === 1 ? 'horário ativo' : 'horários ativos'} na fila.`); }
     else {
@@ -295,7 +304,7 @@
     if (!events.length) { const li = document.createElement('li'); li.className = 'muted'; li.textContent = 'Ainda não há eventos recebidos do dispositivo.'; root.appendChild(li); return; }
     events.forEach(event => { const li = document.createElement('li'); const time = document.createElement('time'); time.textContent = event.time || localDate(event.created_at); const text = document.createElement('span'); text.textContent = event.text || event.message || event.action || 'Evento do dispositivo'; li.append(time, text); root.appendChild(li); });
   }
-  // Mensagem do relé: mostra se está ATIVADO (contato fechado) ou DESATIVADO, e avisa se divergir do comando.
+  // Mostra o sinal lógico lido no GPIO; o estado dos contatos físicos não é medido.
   function updateRelayBox(device, fresh) {
     let box = $('relayMessage');
     if (!box) { box = document.createElement('div'); box.id = 'relayMessage'; box.className = 'relay-message'; const anchor = document.querySelector('.pump-controls'); if (!anchor) return; anchor.after(box); }
@@ -305,9 +314,9 @@
     else if (hasData) {
       const on = device.relay === true, mismatch = device.relay !== device.pump;
       if (mismatch) { tone = 'warn'; title = 'Relé com divergência'; text = `A bomba foi comandada para ${device.pump ? 'ligada' : 'desligada'}, mas o relé está ${on ? 'ativado' : 'desativado'}. A placa tenta corrigir sozinha.`; }
-      else { tone = on ? 'on' : 'off'; title = on ? 'Relé ATIVADO' : 'Relé DESATIVADO'; text = on ? 'Contato fechado: a bomba está recebendo energia.' : 'Contato aberto: a bomba está sem energia.'; }
+      else { tone = on ? 'on' : 'off'; title = on ? 'Relé ATIVADO' : 'Relé DESATIVADO'; text = on ? 'Sinal de acionamento ativo no GPIO 23. O painel não mede os contatos físicos.' : 'Sinal de acionamento inativo no GPIO 23. O painel não mede os contatos físicos.'; }
       if (!fresh) { tone = 'unknown'; title += ' (último estado conhecido)'; text = 'Sem comunicação recente com a ESP32: não dá para confirmar o relé agora.'; }
-      else text += ' Estado lido no pino do relé da ESP32.';
+      else text += ' Estado lógico lido no GPIO 23 da ESP32; não confirma o contato físico.';
     }
     box.className = `relay-message ${tone}`;
     box.replaceChildren();
@@ -323,7 +332,7 @@
       commands: Array.isArray(raw.commands) ? raw.commands.filter(c => c && typeof c === 'object') : [],
       pendingSchedule: raw.pendingSchedule && Array.isArray(raw.pendingSchedule.payload) ? { id: asStr(raw.pendingSchedule.id, 60), payload: normalizeSlots(raw.pendingSchedule.payload) } : null
     };
-    state.lastPayload = payload; const device = payload.device;
+    state.lastPayload = payload; state.lastPayloadSource = source; const device = payload.device;
     const receivedAt = payload.lastSeen || payload.last_seen || device.updatedAt || device.updated_at;
     const age = receivedAt ? Date.now() - new Date(receivedAt).getTime() : Infinity;
     // BLE reads are live samples from the ESP32, even when its cloud heartbeat is old.

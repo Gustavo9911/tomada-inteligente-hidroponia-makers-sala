@@ -28,12 +28,12 @@ Na mesma pasta do sketch devem estar:
 |---|---|---|
 | Entrada `IN` do relé | GPIO 23 | Relé ativo em LOW no firmware; módulo compatível com lógica de 3,3 V. |
 | DHT22 `DATA` | GPIO 4 | VCC em 3,3 V e GND comum. DHT22 sem placa pode precisar de resistor pull-up 4,7–10 kΩ entre DATA e 3,3 V. |
-| Chave boia | GPIO 5 e GND | `INPUT_PULLUP`; no firmware LOW representa nível baixo. Verifique a orientação/contato da sua boia. |
+| Chave boia (ainda não instalada) | GPIO 5 e GND | `INPUT_PULLUP`; a configuração atual usa `LEVEL_SENSOR_INSTALLED 0`, portanto não há proteção por nível ativa. |
 | Buzzer ativo | GPIO 18 e GND | Pulso intermitente sem `delay()`. Use transistor se o buzzer exceder a corrente segura do GPIO. |
 | Módulo relé | `VCC` 5 V, `GND` e `IN` GPIO 23 | A fonte USB 5 V/2 A alimenta ESP32 e módulo. Confirme a corrente e a compatibilidade da placa. |
 | ESP32 DevKit WROOM-32 | Alimentação pela USB | DHT22 e GPIOs usam lógica 3,3 V. Não aplique 5 V aos GPIOs. |
 
-GND da ESP32, do DHT22, do buzzer e do módulo de relé deve ser comum quando o módulo não fornecer isolamento apropriado. A boia fecha para GND para indicar nível baixo. Faça primeiro o teste da boia desconectado da bomba.
+GND da ESP32, do DHT22, do buzzer e do módulo de relé deve ser comum quando o módulo não fornecer isolamento apropriado. Quando instalada, a boia deve fechar para GND para indicar nível baixo; confirme a orientação elétrica e teste sem a bomba. Até instalar e habilitar o sensor, o painel mostra “Em breve” e o firmware ignora o GPIO 5.
 
 ### Parte de 127/220 V
 
@@ -75,18 +75,18 @@ O painel publicado está em [adib-hidroponia-mika-projects1.vercel.app](https://
 4. Faça login no painel remoto com o usuário e a senha cadastrados no backend. O painel e as APIs exigem sessão; as chaves administrativas Supabase permanecem somente na Vercel.
 5. Confirme que estado, sensores e horário aparecem com dados reais. Comande `DESLIGAR` primeiro e espere a confirmação recebida/executada. Depois teste `LIGAR` apenas com nível normal e uma carga de baixa tensão.
 
-O ESP32 envia telemetria e consulta comandos pela internet. A nuvem não energiza o relé diretamente: a placa valida os comandos, aplica a agenda e faz a última verificação de nível. Se Wi-Fi, internet, Vercel ou Supabase falhar, o controle remoto pode parar, mas a agenda e o bloqueio de nível no firmware continuam funcionando localmente. O histórico mantido no firmware é volátil entre reinicializações, a menos que uma funcionalidade explícita persista os eventos; os registros enviados à nuvem dependem de telemetria recebida.
+O ESP32 envia telemetria e consulta comandos pela internet. A nuvem não energiza o relé diretamente: a placa valida os comandos e aplica a agenda localmente. Se Wi-Fi, internet, Vercel ou Supabase falhar, o controle remoto pode parar, mas a agenda continua enquanto a placa estiver ligada e o relógio permanecer válido. Depois de reiniciar sem internet e sem relógio externo, o firmware mantém a bomba desligada até sincronizar a hora. A proteção por nível só funciona depois de instalar a boia e habilitar `LEVEL_SENSOR_INSTALLED`. O histórico mantido no firmware é volátil entre reinicializações, a menos que uma funcionalidade explícita persista os eventos; os registros enviados à nuvem dependem de telemetria recebida.
 
 ## 8. Roteiro de teste antes da bomba
 
 1. Sem carga de rede, ligue a ESP32 e confirme que o relé inicia no estado desligado.
 2. Abra a interface local e faça login. Confirme que chamadas sem sessão são recusadas.
 3. Verifique leituras DHT22; erro de leitura deve aparecer como indisponível, não como número inventado.
-4. Mude a boia para indicar nível baixo. O buzzer deve piscar e qualquer pedido de ligar deve ser bloqueado; o relé deve desligar.
-5. Retorne a boia ao nível normal e confira se o status só muda após o debounce.
+4. A boia não está instalada nesta configuração; confirme que o painel mostra “Em breve”. Não considere a proteção contra nível baixo disponível ainda.
+5. Depois de instalar a boia e alterar `LEVEL_SENSOR_INSTALLED` para `1`, teste nível baixo e normal sem bomba, confirme buzzer, bloqueio de partida e debounce antes de usar a carga.
 6. Cadastre uma janela de horário próxima e confirme que ela permanece após reiniciar a ESP32. Feche o navegador e observe a automação continuar.
 7. Teste `LIGAR`, `DESLIGAR` e `AUTOMÁTICO`; o modo manual deve expirar depois de 30 minutos.
-8. Na seção de horários, toque em **Adicionar horário**, informe **Ligar** e **Desligar**, deixe **Ativo** marcado e salve. Adicione/desative/remova linhas e confirme o limite de oito; após reiniciar, a programação gravada deve continuar. Pela nuvem, confirme na tela que a agenda foi aplicada pela ESP32.
+8. Na seção de horários, toque em **Adicionar horário**, informe **Ligar** e **Desligar**, deixe **Ativo** marcado e salve. Adicione/desative/remova linhas e confirme o limite de 34; após reiniciar, a programação gravada deve continuar. Pela nuvem, confirme na tela que a agenda foi aplicada pela ESP32.
 9. Teste o BLE e confirme o retorno do estado/acknowledgment.
 10. Conecte a rede com internet e confira o indicador online no painel Vercel após telemetria real. Envie primeiro `DESLIGAR` e confirme o retorno da placa.
 11. Desconecte o Wi-Fi e confirme que o controle local continua ativo; o remoto deve indicar dado desatualizado/offline.
@@ -102,7 +102,7 @@ O ESP32 envia telemetria e consulta comandos pela internet. A nuvem não energiz
 | Painel remoto mostra offline | Verifique Wi-Fi com internet, hora/CA TLS, token pareado nos dois lados e recepção de telemetria. Não publique token em logs. |
 | DHT22 indisponível | Confira DATA no GPIO 4, VCC 3,3 V, GND e pull-up; aguarde a amostragem de 2,5 s. |
 | Relé liga ao contrário | Confirme que o módulo é compatível com lógica ativa em LOW usada no firmware e teste sem bomba. |
-| Bomba não liga | Verifique estado da boia, agenda/modo manual, indicação de nível baixo, fonte e fiação do módulo; proteção de nível sempre prevalece. |
+| Bomba não liga | Verifique agenda/modo manual, fonte e fiação do módulo. A proteção de nível só está ativa quando a boia estiver instalada e `LEVEL_SENSOR_INSTALLED` estiver em `1`. |
 | Bluetooth não aparece no site | Use HTTPS e aparelho/navegador que ofereça Web Bluetooth; confirme que o dispositivo está ligado e anunciando. |
 
 ## 10. Critérios para a demonstração científica
