@@ -25,6 +25,10 @@
 #include <DHT.h>
 #include <time.h>
 #include <esp_system.h>
+#include <esp_bt.h>
+#include <esp_task_wdt.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -49,6 +53,15 @@
 #define RELAY_PIN 23
 #define DHT_PIN 4
 #define LEVEL_PIN 5
+// 0 = chave boia ainda não instalada: o nível é ignorado (painel mostra "Em breve").
+// Troque para 1 quando instalar a boia para voltar a proteger a bomba contra nível baixo.
+#define LEVEL_SENSOR_INSTALLED 0
+
+// Watchdog de hardware: se o programa principal travar por mais de N segundos,
+// a placa reinicia sozinha (o relé volta desligado e o modo salvo é retomado).
+// Se o seu núcleo ESP32 der erro de compilação nessas linhas, troque para 0.
+#define HW_WATCHDOG_ENABLED 1
+#define HW_WATCHDOG_SECONDS 30
 #define BUZZER_PIN 18
 #define DHT_TYPE DHT22
 
@@ -140,6 +153,20 @@ bool pumpOn = false;
 bool manualMode = false;
 bool manualRequest = false;
 
+// Sistema: DESLIGADO (tudo parado) -> LIGADO (bomba manual) -> AUTOMÁTICO (fila de horários).
+// O estado é gravado na memória e volta igual depois de uma queda de energia.
+bool systemOn = false;
+bool autoRun = false;
+bool queueRunningLogged = false;
+
+// Gravações na memória flash são adiadas: nunca no instante em que o relé comuta nem
+// enquanto o Bluetooth responde ao painel (cada gravação pode travar o rádio por alguns ms).
+bool persistDirty = false;
+uint32_t persistDueAt = 0;
+// Desligar a placa (modo economia): quando diferente de 0, é a hora em que a placa dorme.
+uint32_t hibernateAt = 0;
+#define HIBERNATE_DELAY_MS 5000UL
+
 uint32_t manualStartedAt = 0;
 
 // Estatísticas
@@ -186,11 +213,16 @@ static const char* BLE_STATUS_UUID = "7b4a0002-7f3a-4b69-9f33-3a4f8c2c1000";
 static const char* BLE_COMMAND_UUID = "7b4a0003-7f3a-4b69-9f33-3a4f8c2c1000";
 static const char* BLE_ACK_UUID = "7b4a0004-7f3a-4b69-9f33-3a4f8c2c1000";
 static const char* BLE_SCHEDULE_UUID = "7b4a0005-7f3a-4b69-9f33-3a4f8c2c1000";
+static const char* BLE_LIVE_UUID = "7b4a0006-7f3a-4b69-9f33-3a4f8c2c1000";
 BLECharacteristic* bleStatusCharacteristic = nullptr;
 BLECharacteristic* bleAckCharacteristic = nullptr;
 BLECharacteristic* bleScheduleCharacteristic = nullptr;
+BLECharacteristic* bleLiveCharacteristic = nullptr;
+BLE2902* bleAckCccd = nullptr;
 volatile bool bleConnected = false;
 volatile bool bleCommandPending = false;
+uint8_t bleAuthFailures = 0;
+uint32_t bleLockedUntil = 0;
 char bleCommandBuffer[900] = { 0 };
 portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -238,7 +270,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <main class="content" id="overview">
 <section class="grid">
-  <article class="card pump-card" id="control"><div><p class="eyebrow">ESTADO DA BOMBA</p><h2 id="pump" class="metric-value">--</h2><div id="mode" class="muted">Modo aguardando</div></div><span class="pump-emblem" aria-hidden="true">≈</span><div class="controls"><button class="btn-on" onclick="control('on')">▶&nbsp; Ligar</button><button class="btn-off" onclick="control('off')">⏻&nbsp; Desligar</button><button class="btn-auto" onclick="control('auto')">Automático</button></div><div class="pump-meta">Proteção ativa · nível de água tem prioridade</div></article>
+  <article class="card pump-card" id="control"><div><p class="eyebrow">ESTADO DA BOMBA</p><h2 id="pump" class="metric-value">--</h2><div id="mode" class="muted">Modo aguardando</div></div><span class="pump-emblem" aria-hidden="true">≈</span><div class="controls"><button class="btn-on" onclick="control('on')">▶&nbsp; Ligar</button><button class="btn-off" onclick="control('off')">⏻&nbsp; Desligar</button><button class="btn-off" onclick="shutdownBoard()">⏻&nbsp; Desligar placa</button><button class="btn-auto" id="btnAuto" onclick="control('auto')" disabled style="opacity:.5">Automático</button></div><div class="pump-meta" id="relayInfo">Relé: aguardando a leitura</div></article>
   <article class="card metric-card"><span class="metric-label"><i class="metric-icon">♨</i> Temperatura</span><strong id="temp" class="metric-value">--</strong><small class="metric-foot">Sensor DHT22 · leitura atual</small></article>
   <article class="card metric-card"><span class="metric-label"><i class="metric-icon">◌</i> Umidade</span><strong id="hum" class="metric-value">--</strong><small class="metric-foot">Umidade relativa do ar</small></article>
   <article class="card metric-card"><span class="metric-label"><i class="metric-icon">≋</i> Nível da água</span><strong id="level" class="metric-value">--</strong><small class="metric-foot">Reservatório · chave boia</small></article>
@@ -277,6 +309,10 @@ async function api(url, options = {}) {
   return await response.json();
 }
 
+function shutdownBoard() {
+  if (!confirm("Desligar a placa ESP32 e o relé?\nA placa só volta ao apertar o botão EN/RESET ou desligando e ligando a energia.")) return;
+  control("shutdown");
+}
 async function control(action) {
   const controls = [...document.querySelectorAll('button[onclick^="control("]')];
   controls.forEach(button => button.disabled = true);
@@ -385,11 +421,25 @@ async function update() {
 
   document.getElementById("pump").className =
     "metric-value " + (data.pump ? "ok" : "");
+  document.getElementById("relayInfo").textContent =
+    data.relay === true
+      ? "Relé ATIVADO · contato fechado, a bomba está recebendo energia"
+      : data.relay === false
+        ? "Relé DESATIVADO · contato aberto, a bomba está sem energia"
+        : "Relé: sem informação";
+  if (data.relay !== undefined && data.relay !== data.pump) {
+    document.getElementById("relayInfo").textContent += " · ATENÇÃO: o relé não está como o comando";
+  }
 
   document.getElementById("mode").textContent =
-    data.manual
-      ? "Modo manual"
-      : "Modo automático";
+    data.mode === "off"
+      ? "Sistema desligado · tudo parado"
+      : data.mode === "on"
+        ? "Sistema ligado · modo manual"
+        : "Modo automático · fila de horários";
+  const autoButton = document.getElementById("btnAuto");
+  autoButton.disabled = data.mode === "off";
+  autoButton.style.opacity = autoButton.disabled ? ".5" : "";
 
   document.getElementById("temp").textContent =
     data.temp === null
@@ -401,13 +451,14 @@ async function update() {
       ? "--"
       : data.hum.toFixed(1) + " %";
 
-  document.getElementById("level").textContent =
-    data.low
-      ? "BAIXO"
-      : "NORMAL";
-
+document.getElementById("level").textContent =
+    !data.levelSensor
+      ? "Em breve"
+      : data.low
+        ? "BAIXO"
+        : "NORMAL";
   document.getElementById("level").className =
-    "metric-value " + (data.low ? "danger" : "ok");
+    "metric-value " + (!data.levelSensor ? "" : (data.low ? "danger" : "ok"));
 
   document.getElementById("cycles").textContent =
     data.cycles;
@@ -721,6 +772,35 @@ void relayWrite(bool state) {
     output ? HIGH : LOW);
 }
 
+// Estado do relé lido de volta do pino (true = relé ATIVADO / contato fechado).
+// Atenção: isso confirma o sinal no pino do relé, não o contato físico.
+bool relayEnergized() {
+  const int level = digitalRead(RELAY_PIN);
+  return RELAY_ACTIVE_LOW ? (level == LOW) : (level == HIGH);
+}
+
+// Grava modo, ciclos e tempo de uso de uma vez só (valores iguais não geram escrita na flash).
+void persistNow() {
+  persistDirty = false;
+  preferences.begin("hidro", false);
+  preferences.putBool("sysOn", systemOn);
+  preferences.putBool("autoRun", autoRun);
+  preferences.putUInt("cycles", pumpCycles);
+  preferences.putULong64("totalMs", totalPumpMillis);
+  preferences.end();
+}
+
+// Pede para gravar daqui a pouco. "urgent" (usado ao DESLIGAR) grava logo depois da confirmação.
+void markPersist(bool urgent) {
+  const uint32_t due = millis() + (urgent ? 300UL : 3000UL);
+  if (!persistDirty || (int32_t)(due - persistDueAt) < 0) persistDueAt = due;
+  persistDirty = true;
+}
+
+void servicePersist() {
+  if (persistDirty && (int32_t)(millis() - persistDueAt) >= 0) persistNow();
+}
+
 // ============================================================
 // ESTATÍSTICAS DA BOMBA
 // ============================================================
@@ -761,7 +841,7 @@ void setPump(bool state) {
 
     relayWrite(true);
 
-    addHistory("Bomba ligada");
+addHistory("Rele ativado: bomba ligada");
 
   } else {
 
@@ -773,13 +853,10 @@ void setPump(bool state) {
 
     relayWrite(false);
 
-    addHistory("Bomba desligada");
+addHistory("Rele desativado: bomba desligada");
   }
 
-  preferences.begin("hidro", false);
-  preferences.putUInt("cycles", pumpCycles);
-  preferences.putULong64("totalMs", totalPumpMillis);
-  preferences.end();
+  markPersist(false);
 }
 
 void checkpointPumpTime() {
@@ -788,9 +865,7 @@ void checkpointPumpTime() {
   totalPumpMillis += (uint32_t)(now - pumpStartedAt);
   pumpStartedAt = now;
   lastMetricsSaveAt = now;
-  preferences.begin("hidro", false);
-  preferences.putULong64("totalMs", totalPumpMillis);
-  preferences.end();
+  markPersist(false);
 }
 
 // ============================================================
@@ -892,6 +967,10 @@ void loadConfiguration() {
 
   pumpCycles = preferences.getUInt("cycles", 0);
   totalPumpMillis = preferences.getULong64("totalMs", 0);
+  systemOn = preferences.getBool("sysOn", false);
+  autoRun = systemOn && preferences.getBool("autoRun", false);
+  manualMode = systemOn && !autoRun;
+  manualRequest = false;  // depois de reiniciar, a bomba manual só liga se mandarem Ligar de novo
 
   preferences.end();
 }
@@ -901,6 +980,11 @@ void loadConfiguration() {
 // ============================================================
 
 void updateLevel() {
+  if (!LEVEL_SENSOR_INSTALLED) {
+    waterLow = false;
+    levelCandidateLow = false;
+    return;
+  }
 
   bool reading =
     digitalRead(LEVEL_PIN)
@@ -1053,55 +1137,132 @@ bool scheduleWantsPump() {
 // CONTROLE DA BOMBA
 // ============================================================
 
-void serviceControl() {
+const char* modeName() {
+  return !systemOn ? "off" : (autoRun ? "auto" : "on");
+}
 
-  // Nível baixo sempre tem prioridade.
+void saveMode() {
+  markPersist(!systemOn);  // desligar é gravado logo; ligar/automático, em ~3 s
+}
+
+void serviceControlCore() {
+  // Nível baixo (só com a chave boia instalada) sempre tem prioridade.
   if (waterLow) {
-
     if (pumpOn) {
       setPump(false);
     }
-
     return;
   }
 
   // ----------------------------------------------------------
-  // MODO MANUAL
+  // DESLIGADO: para tudo (bomba e fila)
   // ----------------------------------------------------------
-
-  if (manualMode) {
-
-    if (
-      millis() - manualStartedAt >= MANUAL_TIMEOUT_MS) {
-
-      manualMode = false;
-      manualRequest = false;
-
-      addHistory(
-        "Modo manual expirou");
-
-    } else {
-
-      setPump(
-        manualRequest);
-
-      return;
+  if (!systemOn) {
+    queueRunningLogged = false;
+    if (pumpOn) {
+      setPump(false);
     }
+    return;
   }
 
   // ----------------------------------------------------------
-  // MODO AUTOMÁTICO
+  // LIGADO (manual): bomba ligada. Sem chave boia, por segurança ela
+  // para sozinha depois do limite de tempo; o sistema continua ligado.
   // ----------------------------------------------------------
+  if (!autoRun) {
+    queueRunningLogged = false;
+    if (manualRequest && (uint32_t)(millis() - manualStartedAt) >= MANUAL_TIMEOUT_MS) {
+      manualRequest = false;
+      addHistory("Bomba parada por seguranca (limite de 30 min)");
+    }
+    setPump(manualRequest);
+    return;
+  }
 
-  bool wanted =
-    scheduleWantsPump();
-
+  // ----------------------------------------------------------
+  // AUTOMÁTICO: fila de horários (repete todos os dias)
+  // ----------------------------------------------------------
+  const bool wanted = scheduleWantsPump();
+  if (wanted != queueRunningLogged) {
+    queueRunningLogged = wanted;
+    addHistory(wanted ? "Fila: horario iniciou" : "Fila: horario terminou");
+  }
   setPump(wanted);
+}
+
+// Garante que o pino do relé sempre reflita o estado pedido para a bomba.
+// Pede para a placa entrar em modo economia (deep sleep) com o relé desativado e retido.
+// Só volta ao apertar EN/RESET ou desligando e ligando a energia. Espera uns segundos
+// para a confirmação chegar ao painel antes de dormir.
+void requestHibernate() {
+  hibernateAt = millis() + HIBERNATE_DELAY_MS;
+  if (hibernateAt == 0) hibernateAt = 1;
+  addHistory("Placa sera desligada (modo economia)");
+}
+
+void serviceHibernate() {
+  if (hibernateAt == 0 || (int32_t)(millis() - hibernateAt) < 0) return;
+  hibernateAt = 0;
+  systemOn = false;
+  autoRun = false;
+  relayWrite(false);
+  persistNow();
+  gpio_hold_en((gpio_num_t)RELAY_PIN);
+  gpio_deep_sleep_hold_en();
+  Serial.println("Placa desligada (modo economia). Aperte EN/RESET para ligar.");
+  Serial.flush();
+  esp_deep_sleep_start();
+}
+
+void relayWatch() {
+  static uint32_t lastNote = 0;
+  if (relayEnergized() == pumpOn) return;
+  relayWrite(pumpOn);
+  if (lastNote == 0 || (uint32_t)(millis() - lastNote) >= 5000) {
+    lastNote = millis() ? millis() : 1;
+    addHistory("Rele reajustado ao estado da bomba");
+  }
+}
+
+void serviceControl() {
+  serviceControlCore();
+  relayWatch();
 }
 
 // ============================================================
 // WI-FI
 // ============================================================
+
+#if HW_WATCHDOG_ENABLED
+void startWatchdog() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t twdt;
+  memset(&twdt, 0, sizeof(twdt));
+  twdt.timeout_ms = HW_WATCHDOG_SECONDS * 1000;
+  twdt.idle_core_mask = (1 << portNUM_PROCESSORS) - 1;
+  twdt.trigger_panic = true;
+  esp_task_wdt_reconfigure(&twdt);
+#else
+  esp_task_wdt_init(HW_WATCHDOG_SECONDS, true);
+#endif
+  enableLoopWDT();  // o loop() passa a alimentar o watchdog a cada volta
+}
+#endif
+
+const char* resetReasonText(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON: return "energia ligada";
+    case ESP_RST_EXT: return "botao EN/reset";
+    case ESP_RST_SW: return "reinicio por software";
+    case ESP_RST_PANIC: return "ERRO DO PROGRAMA (panic)";
+    case ESP_RST_INT_WDT: return "watchdog (travamento)";
+    case ESP_RST_TASK_WDT: return "watchdog (travamento)";
+    case ESP_RST_WDT: return "watchdog (travamento)";
+    case ESP_RST_DEEPSLEEP: return "saiu do modo economia";
+    case ESP_RST_BROWNOUT: return "QUEDA DE TENSAO (brownout)";
+    default: return "motivo desconhecido";
+  }
+}
 
 void startAccessPoint() {
 
@@ -1153,7 +1314,8 @@ void startAccessPoint() {
 // ------------------------------------------------------------
 
 void serviceWiFi() {
-
+  static bool printed = false;
+  static bool loggedDisconnected = false;
   static wl_status_t lastStatus =
     WL_NO_SHIELD;
 
@@ -1174,11 +1336,8 @@ void serviceWiFi() {
 
   // Conectado
   if (status == WL_CONNECTED) {
-    static bool printed =
-      false;
-
+    loggedDisconnected = false;
     if (!printed) {
-
       printed = true;
 
       Serial.println();
@@ -1217,7 +1376,7 @@ void serviceWiFi() {
     return;
   }
 
-  static bool loggedDisconnected = false;
+  printed = false;
   if (!loggedDisconnected) {
     Serial.println("Wi-Fi desconectado; automação local permanece ativa.");
     loggedDisconnected = true;
@@ -1228,7 +1387,12 @@ void serviceWiFi() {
   // "sta is connecting, cannot set config" se isso ocorrer. O begin inicial
   // já guardou SSID/senha; para novas tentativas use reconnect apenas depois
   // que o estado indicar desconexão.
-  if (status == WL_DISCONNECTED &&
+  // Também reconecta quando o roteador some (WL_NO_SSID_AVAIL), a conexão cai
+  // (WL_CONNECTION_LOST) ou a tentativa falha (WL_CONNECT_FAILED). Não chamar
+  // WiFi.begin() nem WiFi.disconnect() no loop de reconexão: alguns estados ainda
+  // estão transitando para CONNECTING e o driver retorna "sta is connecting,
+  // cannot set config". WiFi.reconnect() reutiliza a configuração já carregada.
+  if ((status == WL_DISCONNECTED || status == WL_NO_SSID_AVAIL || status == WL_CONNECT_FAILED || status == WL_CONNECTION_LOST) &&
       (uint32_t)(millis() - lastWifiAttempt) >= WIFI_RETRY_INTERVAL_MS) {
     lastWifiAttempt = millis();
     Serial.println("Nova tentativa de conexão Wi-Fi.");
@@ -1261,6 +1425,8 @@ String makeToken() {
 }
 
 // ------------------------------------------------------------
+
+bool constantTimeEquals(const String& a, const char* b);
 
 bool requireAuth(
   bool redirect = false) {
@@ -1316,14 +1482,17 @@ bool requireAuth(
     return false;
   }
 
-  String cookie =
-    server.header("Cookie");
-
-  String expected =
-    "HIDROSESSID=" + sessionToken;
-
-  if (
-    cookie.indexOf(expected) == -1) {
+  String cookie = server.header("Cookie");
+  // Extrai o valor do cookie HIDROSESSID e compara por igualdade exata, em tempo constante.
+  String presented;
+  const int cookieStart = cookie.indexOf("HIDROSESSID=");
+  if (cookieStart >= 0) {
+    const int valueStart = cookieStart + 12;
+    const int valueEnd = cookie.indexOf(';', valueStart);
+    presented = valueEnd < 0 ? cookie.substring(valueStart) : cookie.substring(valueStart, valueEnd);
+    presented.trim();
+  }
+  if (cookieStart < 0 || !constantTimeEquals(presented, sessionToken.c_str())) {
 
     if (redirect) {
 
@@ -1369,8 +1538,24 @@ void handleLoginPage() {
 // LOGIN
 // ============================================================
 
-void handleLogin() {
+// Comparação de segredo em tempo constante (não vaza onde a senha diverge).
+bool constantTimeEquals(const String& a, const char* b) {
+  const size_t lb = strlen(b);
+  uint8_t diff = (a.length() == lb) ? 0 : 1;
+  for (size_t i = 0; i < lb; ++i) {
+    const char ca = i < a.length() ? a[i] : 0;
+    diff |= (uint8_t)(ca ^ b[i]);
+  }
+  return diff == 0;
+}
 
+void handleLogin() {
+  static uint8_t loginFailures = 0;
+  static uint32_t loginLockedUntil = 0;
+  if (loginLockedUntil != 0 && (int32_t)(millis() - loginLockedUntil) < 0) {
+    server.send(429, "application/json", "{\"ok\":false,\"error\":\"Muitas tentativas. Aguarde 1 minuto.\"}");
+    return;
+  }
   String user =
     server.arg("user");
 
@@ -1378,8 +1563,8 @@ void handleLogin() {
     server.arg("password");
 
   if (
-    user == WEB_USER && password == WEB_PASSWORD) {
-
+    constantTimeEquals(user, WEB_USER) & constantTimeEquals(password, WEB_PASSWORD)) {
+    loginFailures = 0;
     sessionToken =
       makeToken();
 
@@ -1396,7 +1581,11 @@ void handleLogin() {
       "{\"ok\":true}");
 
   } else {
-
+    if (++loginFailures >= 5) {
+      loginFailures = 0;
+      loginLockedUntil = millis() + 60000UL;
+      if (loginLockedUntil == 0) loginLockedUntil = 1;
+    }
     server.send(
       401,
       "application/json",
@@ -1467,6 +1656,12 @@ void handleStatus() {
     manualMode
       ? F("true")
       : F("false");
+  json += F(",\"relay\":");
+  json += relayEnergized() ? F("true") : F("false");
+  json += F(",\"mode\":\"");
+  json += modeName();
+  json += F("\",\"levelSensor\":");
+  json += LEVEL_SENSOR_INSTALLED ? F("true") : F("false");
 
   uint32_t remaining = 0;
 
@@ -1866,19 +2061,41 @@ bool processAction(const char* action, JsonVariantConst payload, String& error) 
       error = "Nivel baixo: comando recusado pelo ESP32";
       return false;
     }
+    systemOn = true;
+    autoRun = false;
     manualMode = true;
     manualRequest = true;
     manualStartedAt = millis();
-    addHistory("Modo manual solicitado");
+    hibernateAt = 0;  // ligar cancela um desligamento da placa que estava pendente
+    saveMode();
+    addHistory("Sistema ligado: bomba em modo manual");
   } else if (strcmp(action, "off") == 0) {
-    manualMode = true;
-    manualRequest = false;
-    manualStartedAt = millis();
-    addHistory("Modo manual: desligar solicitado");
-  } else if (strcmp(action, "auto") == 0) {
+    systemOn = false;
+    autoRun = false;
     manualMode = false;
     manualRequest = false;
-    addHistory("Modo automatico ativado");
+    saveMode();
+    addHistory("Sistema desligado: tudo parado");
+    if (payload["halt"] | false) requestHibernate();
+  } else if (strcmp(action, "shutdown") == 0) {
+    systemOn = false;
+    autoRun = false;
+    manualMode = false;
+    manualRequest = false;
+    saveMode();
+    addHistory("Sistema desligado: tudo parado");
+    requestHibernate();
+  } else if (strcmp(action, "auto") == 0) {
+    if (!systemOn) {
+      error = "Ligue o sistema antes de ativar o modo automatico";
+      return false;
+    }
+    autoRun = true;
+    manualMode = false;
+    manualRequest = false;
+    hibernateAt = 0;
+    saveMode();
+    addHistory("Modo automatico ativado: fila em execucao");
   } else if (strcmp(action, "schedules") == 0) {
     ScheduleSlot candidate[SLOT_COUNT];
     if (payload.is<const char*>()) {
@@ -1940,6 +2157,8 @@ class HydroBleCommandCallbacks : public BLECharacteristicCallbacks {
 };
 
 void startBle() {
+  // Libera ~30 KB do Bluetooth clássico (não usado), deixando RAM para o TLS da nuvem.
+  esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
   BLEDevice::init(BLE_DEVICE_NAME);
   BLEDevice::setMTU(517);
   BLEServer* bleServer = BLEDevice::createServer();
@@ -1950,10 +2169,14 @@ void startBle() {
   BLECharacteristic* command = service->createCharacteristic(BLE_COMMAND_UUID, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
   command->setCallbacks(new HydroBleCommandCallbacks());
   bleAckCharacteristic = service->createCharacteristic(BLE_ACK_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
-  bleAckCharacteristic->addDescriptor(new BLE2902());
+  bleAckCccd = new BLE2902();
+  bleAckCharacteristic->addDescriptor(bleAckCccd);
   bleAckCharacteristic->setValue("{\"ready\":true}");
   bleScheduleCharacteristic = service->createCharacteristic(BLE_SCHEDULE_UUID, BLECharacteristic::PROPERTY_READ);
   bleScheduleCharacteristic->setValue("");
+  // "Live": texto curto (cabe em 1 pacote BLE, leitura atômica) com hora, temperatura, umidade e a revisão do estado.
+  bleLiveCharacteristic = service->createCharacteristic(BLE_LIVE_UUID, BLECharacteristic::PROPERTY_READ);
+  bleLiveCharacteristic->setValue("--:--:--|--|--|0");
   service->start();
   BLEAdvertising* advertising = BLEDevice::getAdvertising();
   advertising->addServiceUUID(BLE_SERVICE_UUID);
@@ -1964,41 +2187,75 @@ void startBle() {
 
 String buildStatusJson() {
   StaticJsonDocument<1024> doc;
-  doc["pump"] = pumpOn;
+doc["pump"] = pumpOn;
+  doc["relay"] = relayEnergized();
   doc["low"] = waterLow;
-  doc["manual"] = manualMode;
-  doc["temp"] = dhtOk ? temperatureC : NAN;
-  doc["hum"] = dhtOk ? humidityPct : NAN;
+doc["manual"] = manualMode;
+  doc["mode"] = modeName();
+  doc["levelSensor"] = LEVEL_SENSOR_INSTALLED != 0;
   doc["dhtOk"] = dhtOk;
   doc["cycles"] = pumpCycles;
   doc["totalMin"] = (uint32_t)(liveTotalPumpMillis() / 60000ULL);
   doc["wifi"] = WiFi.status() == WL_CONNECTED;
   doc["apMode"] = apMode;
   doc["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
-  doc["rssi"] = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
   doc["timeSynced"] = timeIsValid();
-  doc["now"] = currentTimeText();
+  doc["date"] = timeIsValid() ? currentTimeText().substring(0, 10) : String("");
   doc["cloud"] = cloudOnline;
   doc["ble"] = bleConnected;
-  // A agenda vai em uma característica BLE própria (texto compacto), para o status ficar abaixo do limite GATT.
+  // Hora, temperatura e umidade (que mudam a todo instante) vão na característica "live";
+  // a agenda vai na sua própria. Assim este JSON só muda quando algo importante muda.
   String output;
   serializeJson(doc, output);
   return output;
 }
 
-void serviceBle() {
-  if (bleStatusCharacteristic != nullptr) {
-    static uint32_t lastStatus = 0;
-    if ((uint32_t)(millis() - lastStatus) >= 1000) {
-      lastStatus = millis();
-      String status = buildStatusJson();
-      bleStatusCharacteristic->setValue(status.c_str());
-      if (bleScheduleCharacteristic != nullptr) {
-        String schedule = buildScheduleCompact();
-        bleScheduleCharacteristic->setValue(schedule.c_str());
-      }
-    }
+// Texto curto para leitura atômica pelo painel: "HH:MM:SS|temp|umid|rev".
+String buildLiveText(uint8_t rev) {
+  String out;
+  if (timeIsValid()) {
+    const String full = currentTimeText();
+    out = full.substring(full.length() - 8);
+  } else {
+    out = "--:--:--";
   }
+  out += "|";
+  out += dhtOk ? String(temperatureC, 1) : String("--");
+  out += "|";
+  out += dhtOk ? String((int)(humidityPct + 0.5f)) : String("--");
+  out += "|";
+  out += String((int)rev);
+  return out;
+}
+
+// Atualiza as características BLE. O status e a agenda só são reescritos quando mudam
+// (e antes do "live", cuja revisão avisa o painel); assim uma leitura em andamento
+// quase nunca coincide com uma atualização.
+void publishBle(bool force) {
+  static uint32_t lastPublish = 0;
+  static String lastStatus;
+  static String lastSchedule;
+  static uint8_t rev = 0;
+  if (!force && (uint32_t)(millis() - lastPublish) < 1000) return;
+  lastPublish = millis();
+  if (bleStatusCharacteristic == nullptr) return;
+  const String status = buildStatusJson();
+  const String schedule = buildScheduleCompact();
+  if (status != lastStatus || schedule != lastSchedule) {
+    lastStatus = status;
+    lastSchedule = schedule;
+    rev = (rev + 1) % 100;
+    bleStatusCharacteristic->setValue(status.c_str());
+    if (bleScheduleCharacteristic != nullptr) bleScheduleCharacteristic->setValue(schedule.c_str());
+  }
+  if (bleLiveCharacteristic != nullptr) {
+    const String live = buildLiveText(rev);
+    bleLiveCharacteristic->setValue(live.c_str());
+  }
+}
+
+void serviceBle() {
+  publishBle(false);
   if (!bleCommandPending) return;
   char request[sizeof(bleCommandBuffer)];
   portENTER_CRITICAL(&bleMux);
@@ -2011,21 +2268,25 @@ void serviceBle() {
   String response;
   String failure;
   if (parseError || !doc["id"].is<const char*>() || !doc["action"].is<const char*>()) response = "{\"ok\":false,\"error\":\"JSON ou campos invalidos\"}";
-  else {
+else if (bleLockedUntil != 0 && (int32_t)(millis() - bleLockedUntil) < 0) response = "{\"ok\":false,\"error\":\"Muitas tentativas. Aguarde 1 minuto.\"}";
+  else if (!constantTimeEquals(String(doc["key"] | ""), WEB_PASSWORD)) {
+    if (++bleAuthFailures >= 5) {
+      bleAuthFailures = 0;
+      bleLockedUntil = millis() + 60000UL;
+      if (bleLockedUntil == 0) bleLockedUntil = 1;
+    }
+    response = "{\"ok\":false,\"error\":\"Senha do Bluetooth incorreta\"}";
+    Serial.println("BLE comando recusado: senha incorreta.");
+  } else {
+    bleAuthFailures = 0;
     const String id = doc["id"].as<String>();
     const String action = doc["action"].as<String>();
-    preferences.begin("hidro", true);
-    String lastBleId = preferences.getString("lastBle", "");
-    preferences.end();
+    static String lastBleId;  // só em RAM: o painel gera um id novo a cada clique
     bool ok;
     if (lastBleId == id) ok = true;  // reenvio BLE: confirma sem executar de novo
     else {
       ok = processAction(action.c_str(), doc["payload"].as<JsonVariantConst>(), failure);
-      if (ok) {
-        preferences.begin("hidro", false);
-        preferences.putString("lastBle", id);
-        preferences.end();
-      }
+      if (ok) lastBleId = id;
     }
     StaticJsonDocument<256> ack;
     ack["id"] = id;
@@ -2035,9 +2296,10 @@ void serviceBle() {
     serializeJson(ack, response);
     Serial.printf("BLE comando %s: %s\n", action.c_str(), ok ? "confirmado" : "recusado");
   }
+  publishBle(true);
   if (bleAckCharacteristic != nullptr) {
     bleAckCharacteristic->setValue(response.c_str());
-    bleAckCharacteristic->notify();
+    if (bleAckCccd != nullptr && bleAckCccd->getNotifications()) bleAckCharacteristic->notify();  // só se algum app assinou
   }
 }
 
@@ -2045,17 +2307,19 @@ bool cloudConfigured() {
   return String(CLOUD_BASE_URL).startsWith("https://") && strcmp(CLOUD_DEVICE_TOKEN, "CONFIGURE_TOKEN_DO_DISPOSITIVO") != 0 && strlen(CLOUD_DEVICE_TOKEN) > 20 && strlen(CLOUD_ROOT_CA) > 100;
 }
 
-bool cloudRequest(const char* method, const char* path, const String& body, String& responseBody) {
+bool cloudRequest(const char* method, const char* path, const String& body, String& responseBody, int* statusCode = nullptr) {
   WiFiClientSecure client;
   client.setCACert(CLOUD_ROOT_CA);
   HTTPClient http;
-  http.setTimeout(2500);
+  http.setConnectTimeout(8000);
+  http.setTimeout(8000);
   const String url = String(CLOUD_BASE_URL) + path;
   if (!http.begin(client, url)) return false;
   http.addHeader("Authorization", String("Bearer ") + CLOUD_DEVICE_TOKEN);
   http.addHeader("X-Device-ID", CLOUD_DEVICE_ID);
   if (strcmp(method, "GET") != 0) http.addHeader("Content-Type", "application/json");
   int code = strcmp(method, "GET") == 0 ? http.GET() : http.sendRequest(method, body);
+  if (statusCode) *statusCode = code;
   responseBody = http.getString();
   http.end();
   return code >= 200 && code < 300;
@@ -2063,9 +2327,12 @@ bool cloudRequest(const char* method, const char* path, const String& body, Stri
 
 String buildTelemetryJson() {
   DynamicJsonDocument doc(8192);
-  doc["pump"] = pumpOn;
+doc["pump"] = pumpOn;
+  doc["relay"] = relayEnergized();
   doc["low"] = waterLow;
-  doc["manual"] = manualMode;
+doc["manual"] = manualMode;
+  doc["mode"] = modeName();
+  doc["levelSensor"] = LEVEL_SENSOR_INSTALLED != 0;
   if (dhtOk) {
     doc["temp"] = temperatureC;
     doc["hum"] = humidityPct;
@@ -2103,22 +2370,38 @@ String buildTelemetryJson() {
   return body;
 }
 
+// Envia ao painel a confirmação (executado/recusado) dos comandos. Se a rede falhar,
+// guarda a confirmação e tenta de novo no próximo ciclo (até 6 vezes), para o painel
+// não ficar com o comando "aguardando" depois de a placa já ter executado.
+void cloudFlushAcks() {
+  static RemoteResult held;
+  static bool haveHeld = false;
+  static uint8_t tries = 0;
+  String result;
+  while (haveHeld || (cloudResultQueue && xQueueReceive(cloudResultQueue, &held, 0) == pdTRUE)) {
+    haveHeld = true;
+    StaticJsonDocument<256> body;
+    body["id"] = held.id;
+    body["stage"] = "executed";
+    body["ok"] = held.ok;
+    if (!held.ok) body["error"] = held.error;
+    String serialized;
+    serializeJson(body, serialized);
+    int code = 0;
+    const bool sent = cloudRequest("POST", "/api/device/ack", serialized, result, &code);
+    cloudOnline = sent || (code >= 400 && code < 500);
+    if (!sent && (code <= 0 || code >= 500) && ++tries < 6) return;  // falha de rede/servidor: tenta de novo
+    haveHeld = false;  // enviado, recusado pela API (4xx) ou desistiu depois de 6 tentativas
+    tries = 0;
+  }
+}
+
 void cloudWorker(void*) {
   uint32_t lastTelemetry = 0, lastCommandPoll = 0;
   for (;;) {
     if (cloudConfigured() && WiFi.status() == WL_CONNECTED) {
       String result;
-      RemoteResult ack;
-      while (cloudResultQueue && xQueueReceive(cloudResultQueue, &ack, 0) == pdTRUE) {
-        StaticJsonDocument<256> body;
-        body["id"] = ack.id;
-        body["stage"] = "executed";
-        body["ok"] = ack.ok;
-        if (!ack.ok) body["error"] = ack.error;
-        String serialized;
-        serializeJson(body, serialized);
-        cloudOnline = cloudRequest("POST", "/api/device/ack", serialized, result);
-      }
+      cloudFlushAcks();
       const uint32_t now = millis();
       if ((uint32_t)(now - lastTelemetry) >= 15000UL) {
         lastTelemetry = now;
@@ -2164,7 +2447,7 @@ void serviceCloudCommands() {
   if (lastId == command.id) {
     result.ok = true;
   } else {
-    DynamicJsonDocument payload(4096);
+    DynamicJsonDocument payload(6144);  // 34 horários usam ~2,7 KB; sobra margem para bibliotecas JSON mais antigas
     DeserializationError parseError = deserializeJson(payload, command.payload);
     String error;
     result.ok = !parseError && processAction(command.action, payload.as<JsonVariantConst>(), error);
@@ -2283,15 +2566,18 @@ void setup() {
 
   Serial.println(
     "================================");
-
   // ----------------------------------------------------------
   // GPIO
   // ----------------------------------------------------------
 
+  // Libera o pino do relé caso a placa tenha acordado do modo economia (ele ficava retido desligado).
+  gpio_deep_sleep_hold_dis();
+  gpio_hold_dis((gpio_num_t)RELAY_PIN);
+  // Nível inativo ANTES de virar saída: o relé não recebe nenhum pulso ao ligar a placa.
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
   pinMode(
     RELAY_PIN,
     OUTPUT);
-
   // Fail-safe:
   // bomba começa desligada.
   relayWrite(false);
@@ -2306,8 +2592,7 @@ void setup() {
   levelCandidateLow =
     (digitalRead(LEVEL_PIN) == LOW_LEVEL_READING);
   // Inicializa bloqueado se a boia já indicar nível baixo.
-  waterLow = levelCandidateLow;
-
+  waterLow = levelCandidateLow && LEVEL_SENSOR_INSTALLED;
   levelCandidateSince =
     millis();
 
@@ -2316,7 +2601,14 @@ void setup() {
   // ----------------------------------------------------------
 
   loadConfiguration();
-
+  {
+    // Registra por que a placa reiniciou (ajuda a descobrir queda de tensão ao ligar o relé).
+    const char* why = resetReasonText(esp_reset_reason());
+    Serial.printf("Reinicio: %s\n", why);
+    char note[64];
+    snprintf(note, sizeof(note), "Reinicio: %s", why);
+    addHistory(note);
+  }
   // ----------------------------------------------------------
   // DHT
   // ----------------------------------------------------------
@@ -2332,6 +2624,7 @@ void setup() {
   WiFi.mode(
     WIFI_STA);
 
+  WiFi.setSleep(true);  // modem-sleep: obrigatório para Wi-Fi + Bluetooth conviverem sem quedas
   WiFi.setAutoReconnect(
     true);
 
@@ -2376,6 +2669,9 @@ void setup() {
 
   Serial.println(
     "Aguardando conexao Wi-Fi...");
+#if HW_WATCHDOG_ENABLED
+  startWatchdog();
+#endif
 }
 
 // ============================================================
@@ -2401,4 +2697,7 @@ void loop() {
 
   // Servidor
   server.handleClient();
+  // Gravações adiadas e desligamento da placa (por último, depois de responder a todos)
+  servicePersist();
+  serviceHibernate();
 }

@@ -326,7 +326,8 @@
     state.lastPayload = payload; const device = payload.device;
     const receivedAt = payload.lastSeen || payload.last_seen || device.updatedAt || device.updated_at;
     const age = receivedAt ? Date.now() - new Date(receivedAt).getTime() : Infinity;
-    const fresh = age < 45000;
+    // BLE reads are live samples from the ESP32, even when its cloud heartbeat is old.
+    const fresh = source === 'ble' || age < 45000;
     const remotePill = $('remotePill'); if (remotePill) { remotePill.classList.toggle('online', fresh); remotePill.classList.toggle('offline', !fresh); const label = remotePill.querySelector('span'); if (label) label.textContent = fresh ? 'ESP32 conectado' : 'Dispositivo offline'; }
     setClass('staleBanner', 'hidden', fresh);
     safeText('pumpState', device.pump ? 'Bomba ligada' : device.pump === false ? 'Bomba desligada' : 'Aguardando estado');
