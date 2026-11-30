@@ -655,7 +655,8 @@ String slotTime(
   uint8_t hour,
   uint8_t minute) {
 
-  char buffer[6];
+  // Campo dimensionado mesmo se a flash contém um valor corrompido (> 99).
+  char buffer[12];
 
   snprintf(
     buffer,
@@ -1986,10 +1987,11 @@ void handleSchedules() {
 // = usado(1) ativo(1) HHMM(ligar) HHMM(desligar). No máximo 340 caracteres.
 String buildScheduleCompact() {
   String out;
-  out.reserve(SLOT_COUNT * 10 + 1);
+  out.reserve(SLOT_COUNT * 15 + 1);  // margem para valor de hora/minuto corrompido
   for (uint8_t i = 0; i < SLOT_COUNT; ++i) {
     if (!slots[i].used) continue;
-    char item[11];
+    // Até 15 bytes com uint8_t fora da faixa; evita truncar/ler além do buffer.
+    char item[16];
     snprintf(item, sizeof(item), "1%c%02u%02u%02u%02u",
              slots[i].enabled ? '1' : '0',
              slots[i].startHour, slots[i].startMinute,

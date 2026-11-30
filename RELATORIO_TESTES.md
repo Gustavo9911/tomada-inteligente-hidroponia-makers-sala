@@ -32,7 +32,7 @@ Também foi feito **teste de mutação**: 14 proteções foram quebradas de prop
 - Restaurada a fila de operações Bluetooth que eu havia apagado por engano (pego pelos testes).
 
 **Relé**
-- Em modo DESLIGADO o relé nunca recebe energia (testado em 20 mil operações aleatórias e no boot).
+- Em modo DESLIGADO o firmware mantém a bobina do relé desativada por sinal ativo em LOW: GPIO 23 fica em HIGH (aprox. 3,3 V) e o contato normalmente aberto deve ficar aberto. O GPIO continua emitindo nível lógico; ele não alimenta a bomba.
 - Ao ligar a placa, o pino do relé recebe o nível inativo ANTES de virar saída (sem pulso).
 - Vigia do relé: se o pino sair do estado pedido, é corrigido e registrado.
 - Mensagem do relé no painel e na página local: ATIVADO / DESATIVADO / divergência / sem comunicação.
@@ -57,9 +57,17 @@ Ligar dentro de 5 s cancela.
 - Buffers do JSON dos 34 horários com margem para bibliotecas mais antigas.
 - Watchdog de hardware (30 s): se o programa travar, a placa reinicia com o relé desligado.
 
+## Auditoria local — 30/11/2026
+- Firmware compilado com Arduino CLI 1.5.1, ESP32 core 3.3.11, flash 4 MB e partição Huge APP: 1.907.267 bytes de flash (60%) e 67.628 bytes de RAM global (20%).
+- Sintaxe JavaScript validada em 14 arquivos; smoke tests de sessão, status, comandos de dispositivo e configuração passaram.
+- Corrigida a repetição de configuração Wi-Fi durante estados de conexão: as tentativas agora usam `WiFi.reconnect()`.
+- Leituras BLE ao vivo agora são mostradas como atuais mesmo quando o heartbeat na nuvem está antigo.
+- Buffers de formatação de horários ampliados para evitar truncamento se houver dado corrompido na flash.
+- Removidos dois arquivos auxiliares duplicados e sem referências (`cloud/api.js` e `cloud/api/app.js`); o helper único continua em `cloud/lib/api.js`.
+
 ## O que NÃO foi possível verificar
-- Compilação no Arduino IDE com o seu núcleo ESP32 (o código compila nos dois estilos de API, antigo e 3.x).
-  Se o watchdog der erro de compilação, troque `HW_WATCHDOG_ENABLED` para `0`.
+- O funcionamento físico do módulo/contato do relé, bomba, sensores, Bluetooth com o navegador do usuário e Wi-Fi da escola.
+- Certificado TLS do `HydroSecrets.h`.
 - Certificado TLS do `HydroSecrets.h` e o Wi-Fi da escola.
 - O efeito elétrico do relé/bomba sobre a alimentação (queda de tensão). O software só consegue registrar.
 - O contato físico do relé: o painel mostra o estado lido no pino, não o contato.
