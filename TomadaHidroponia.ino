@@ -63,7 +63,6 @@
 // Se o seu núcleo ESP32 der erro de compilação nessas linhas, troque para 0.
 #define HW_WATCHDOG_ENABLED 1
 #define HW_WATCHDOG_SECONDS 30
-#define BUZZER_PIN 18
 #define DHT_TYPE DHT22
 
 // Habilite a nuvem após provisionar o backend. O token nunca vai para a UI.
@@ -187,8 +186,6 @@ uint32_t lastDhtRead = 0;
 bool waterLow = false;
 bool levelCandidateLow = false;
 uint32_t levelCandidateSince = 0;
-bool buzzerState = false;
-uint32_t buzzerPhaseSince = 0;
 
 // Wi-Fi
 uint32_t wifiStartedAt = 0;
@@ -1012,24 +1009,6 @@ void updateLevel() {
       addHistory(
         "Nivel de agua normal");
     }
-  }
-}
-
-// Alarme intermitente não-bloqueante: 250 ms ligado, 750 ms desligado.
-void serviceBuzzer() {
-  const uint32_t now = millis();
-  if (!waterLow) {
-    buzzerState = false;
-    buzzerPhaseSince = now;
-    digitalWrite(BUZZER_PIN, LOW);
-    return;
-  }
-
-  const uint32_t phaseDuration = buzzerState ? 250UL : 750UL;
-  if ((uint32_t)(now - buzzerPhaseSince) >= phaseDuration) {
-    buzzerState = !buzzerState;
-    buzzerPhaseSince = now;
-    digitalWrite(BUZZER_PIN, buzzerState ? HIGH : LOW);
   }
 }
 
@@ -2609,9 +2588,6 @@ void setup() {
     LEVEL_PIN,
     INPUT_PULLUP);
 
-  pinMode(BUZZER_PIN, OUTPUT);
-  digitalWrite(BUZZER_PIN, LOW);
-
   levelCandidateLow =
     (digitalRead(LEVEL_PIN) == LOW_LEVEL_READING);
   // Inicializa bloqueado se a boia já indicar nível baixo.
@@ -2708,7 +2684,6 @@ void loop() {
 
   // Sensores
   updateLevel();
-  serviceBuzzer();
 
   updateDht();
 
