@@ -1,8 +1,9 @@
 const { randomUUID } = require('node:crypto');
 const { json, fail, method, db, env, userAuth, guardOrigin } = require('../lib/api');
+const ALLOWED_SLOT_KEYS = new Set(['used', 'enabled', 'start', 'stop']);
 
 function validSlots(slots) {
-  return Array.isArray(slots) && slots.length === 34 && slots.every(s => s && typeof s.enabled === 'boolean' && (s.used === undefined || typeof s.used === 'boolean') && /^([01]\d|2[0-3]):[0-5]\d$/.test(s.start) && /^([01]\d|2[0-3]):[0-5]\d$/.test(s.stop) && (s.used === false || s.start !== s.stop));
+  return Array.isArray(slots) && slots.length === 34 && slots.every(s => s && typeof s === 'object' && !Array.isArray(s) && Object.keys(s).every(key => ALLOWED_SLOT_KEYS.has(key)) && typeof s.enabled === 'boolean' && (s.used === undefined || typeof s.used === 'boolean') && typeof s.start === 'string' && typeof s.stop === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(s.start) && /^([01]\d|2[0-3]):[0-5]\d$/.test(s.stop) && (s.used === false || s.start !== s.stop));
 }
 module.exports = async (req, res) => {
   if (!method(req, res, 'POST')) return;
@@ -27,5 +28,5 @@ module.exports = async (req, res) => {
     await db(`commands?device_id=eq.${encodeURIComponent(device)}&action=${sameKind}&status=in.(pending,received)`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify({ status: 'superseded', result: { reason: 'Substituído por solicitação mais recente.' } }) });
     const rows = await db('commands', { method: 'POST', headers: { Prefer: 'return=representation' }, body: JSON.stringify([{ id, device_id: device, action, payload: payload || {}, status: 'pending', idempotency_key: key, created_by: user.username, expires_at: expiresAt }]) });
     json(res, 202, { id: rows?.[0]?.id || id, status: 'pending', message: 'Aguardando o ESP32 buscar e confirmar a execução.' });
-  } catch (error) { fail(res, 503, error.message || 'Não foi possível registrar o comando.'); }
+  } catch { fail(res, 503, 'Não foi possível registrar o comando.'); }
 };

@@ -1,8 +1,9 @@
 const { json, fail, method, db, deviceAuth, deviceId } = require('../../lib/api');
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
-const text = (value, max) => String(value ?? '').slice(0, max);
+const ALLOWED_SLOT_KEYS = new Set(['used', 'enabled', 'start', 'stop']);
+const text = (value, max) => typeof value === 'string' ? value.slice(0, max) : '';
 function validSlot(slot) {
-  return slot && typeof slot === 'object' && typeof slot.enabled === 'boolean' && (slot.used === undefined || typeof slot.used === 'boolean') && HHMM.test(slot.start) && HHMM.test(slot.stop);
+  return slot && typeof slot === 'object' && !Array.isArray(slot) && Object.keys(slot).every(key => ALLOWED_SLOT_KEYS.has(key)) && typeof slot.enabled === 'boolean' && (slot.used === undefined || typeof slot.used === 'boolean') && typeof slot.start === 'string' && typeof slot.stop === 'string' && HHMM.test(slot.start) && HHMM.test(slot.stop);
 }
 module.exports = async (req, res) => {
   if (!method(req, res, 'POST')) return;
@@ -21,5 +22,5 @@ module.exports = async (req, res) => {
     const id = deviceId(req); const now = new Date().toISOString();
     await db('device_state?on_conflict=device_id', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify([{ device_id: id, latest, last_seen: now }]) });
     json(res, 200, { ok: true, receivedAt: now });
-  } catch (error) { fail(res, 503, error.message || 'Não foi possível armazenar telemetria.'); }
+  } catch { fail(res, 503, 'Não foi possível armazenar telemetria.'); }
 };

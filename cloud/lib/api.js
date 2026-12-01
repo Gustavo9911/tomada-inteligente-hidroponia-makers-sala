@@ -32,12 +32,15 @@ async function db(path, options = {}) {
   } });
   const text = await response.text(); let body = null;
   try { body = text ? JSON.parse(text) : null; } catch { body = text; }
-  if (!response.ok) throw new Error(body?.message || body?.hint || `Banco remoto respondeu ${response.status}.`);
+  if (!response.ok) throw new Error(`Falha na operação do backend (${response.status}).`);
   return body;
 }
 function deviceId(req) { return req.headers['x-device-id'] || req.query?.deviceId || env('DEVICE_ID') || 'hidroponia-adib-01'; }
 function deviceAuth(req, res) {
-  const supplied = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  const authorization = req.headers.authorization;
+  const supplied = typeof authorization === 'string' && authorization.length <= 300
+    ? authorization.replace(/^Bearer\s+/i, '')
+    : '';
   const secret = env('DEVICE_TOKEN');
   if (!secret || !constantEqual(supplied, secret) || deviceId(req) !== (env('DEVICE_ID') || 'hidroponia-adib-01')) { fail(res, 401, 'Dispositivo não autenticado.'); return false; }
   return true;
@@ -45,6 +48,7 @@ function deviceAuth(req, res) {
 function validSession(req) {
   const secret = env('REMOTE_SESSION_SECRET');
   const cookies = req.headers.cookie || '';
+  if (typeof cookies !== 'string' || cookies.length > 1024) return null;
   const match = cookies.match(/(?:^|;\s*)hidro_session=([^;]+)/);
   if (!secret || !match) return null;
   const parts = match[1].split('.');

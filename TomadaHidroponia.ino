@@ -1377,22 +1377,19 @@ void serviceWiFi() {
 // ============================================================
 
 String makeToken() {
-
-  uint32_t a =
-    esp_random();
-
-  uint32_t b =
-    esp_random();
-
+  // Token de 128 bits para dificultar tentativa de adivinhação da sessão local.
+  const uint32_t randomWords[4] = {
+    esp_random(), esp_random(), esp_random(), esp_random()
+  };
   char buffer[40];
-
   snprintf(
     buffer,
     sizeof(buffer),
-    "%08lx%08lx",
-    (unsigned long)a,
-    (unsigned long)b);
-
+    "%08lx%08lx%08lx%08lx",
+    (unsigned long)randomWords[0],
+    (unsigned long)randomWords[1],
+    (unsigned long)randomWords[2],
+    (unsigned long)randomWords[3]);
   return String(buffer);
 }
 
@@ -1533,6 +1530,11 @@ void handleLogin() {
 
   String password =
     server.arg("password");
+
+  if (user.length() == 0 || user.length() > 64 || password.length() > 128) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"Credenciais invalidas\"}");
+    return;
+  }
 
   if (
     constantTimeEquals(user, WEB_USER) & constantTimeEquals(password, WEB_PASSWORD)) {
@@ -1988,6 +1990,10 @@ bool parseCompactSchedule(const char* text, ScheduleSlot* out, String& error) {
         error = "Formato de horario invalido";
         return false;
       }
+    }
+    if (p[0] != '1' || (p[1] != '0' && p[1] != '1')) {
+      error = "Formato de horario invalido";
+      return false;
     }
     const uint8_t sh = (p[2] - '0') * 10 + (p[3] - '0');
     const uint8_t sm = (p[4] - '0') * 10 + (p[5] - '0');
@@ -2524,13 +2530,8 @@ void setupRoutes() {
   });
 
   server.on("/teste", HTTP_GET, []() {
-    String body = "<!doctype html><meta charset=utf-8><title>Teste ESP32</title><h1>Servidor HTTP ativo</h1><p>Wi-Fi: ";
-    body += WiFi.status() == WL_CONNECTED ? "conectado" : (apMode ? "AP de emergencia" : "desconectado");
-    body += "</p><p>IP: ";
-    body += WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
-    body += "</p><p>Servidor iniciou e recebeu esta requisicao.</p>";
     server.sendHeader("Cache-Control", "no-store");
-    server.send(200, "text/html; charset=utf-8", body);
+    server.send(200, "text/plain; charset=utf-8", "Servidor HTTP ativo.");
   });
 
   server.onNotFound(

@@ -11,5 +11,5 @@ module.exports = async (req, res) => {
     const pendingRows = await db(`commands?device_id=eq.${encodeURIComponent(id)}&action=eq.schedules&status=in.(pending,received)&expires_at=gt.${encodeURIComponent(new Date().toISOString())}&select=id,payload,created_at&order=created_at.desc&limit=1`);
     const pendingSchedule = Array.isArray(pendingRows?.[0]?.payload) ? { id: pendingRows[0].id, payload: pendingRows[0].payload } : null;
     json(res, 200, { device: rows[0]?.latest || null, lastSeen: rows[0]?.last_seen || null, events, commands, pendingSchedule, pendingCommand: commands.find(c => ['pending', 'received'].includes(c.status)) || null });
-  } catch (error) { fail(res, 503, error.message || 'Falha ao consultar o estado remoto.'); }
+  } catch { fail(res, 503, 'Falha ao consultar o estado remoto.'); }
 };

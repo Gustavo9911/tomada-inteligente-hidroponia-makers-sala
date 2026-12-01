@@ -9,5 +9,5 @@ module.exports = async (req, res) => {
     const rows = await db(`commands?id=eq.${encodeURIComponent(id)}&device_id=eq.${encodeURIComponent(deviceId(req))}&status=in.(pending,received)&select=id`, { method: 'PATCH', headers: { Prefer: 'return=representation' }, body: JSON.stringify({ status, result: { stage, ok, error: typeof error === 'string' ? error.slice(0, 160) : null }, updated_at: new Date().toISOString() }) });
     if (!rows?.length) return fail(res, 409, 'Comando ausente, expirado ou já finalizado.');
     json(res, 200, { ok: true, status });
-  } catch (failure) { fail(res, 503, failure.message || 'Falha ao registrar a confirmação.'); }
+  } catch { fail(res, 503, 'Falha ao registrar a confirmação.'); }
 };
