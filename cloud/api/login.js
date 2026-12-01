@@ -26,7 +26,7 @@ module.exports = async (req, res) => {
   if (!username || !saltText || !expectedText || sessionSecret.length < 32) return fail(res, 503, 'Autenticação do painel ainda não foi configurada.');
 
   const body = req.body || {};
-  if (typeof body.username !== 'string' || typeof body.password !== 'string' || body.password.length > 256) return fail(res, 400, 'Informe usuário e senha.');
+  if (typeof body.username !== 'string' || body.username.length < 1 || body.username.length > 64 || typeof body.password !== 'string' || body.password.length > 256) return fail(res, 400, 'Informe usuário e senha válidos.');
   const salt = Buffer.from(saltText, 'base64');
   const expected = Buffer.from(expectedText, 'base64');
   if (salt.length < 16 || expected.length !== 32) return fail(res, 503, 'Configuração de autenticação inválida.');

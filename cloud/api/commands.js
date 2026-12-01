@@ -1,4 +1,4 @@
-const { json, fail, method, db, deviceAuth, deviceId } = require('../../lib/api');
+const { json, fail, method, db, deviceAuth, deviceId } = require('../lib/api');
 module.exports = async (req, res) => {
   if (!method(req, res, 'GET')) return;
   if (!deviceAuth(req, res)) return;
