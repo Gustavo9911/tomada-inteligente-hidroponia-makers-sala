@@ -1143,7 +1143,9 @@ const char* modeName() {
 }
 
 void saveMode() {
-  markPersist(!systemOn);  // desligar é gravado logo; ligar/automático, em ~3 s
+  // A gravação urgente de DESLIGADO acontece depois de serviceControl(),
+  // quando o relé já recebeu o comando OFF. Modos ligados são agrupados.
+  markPersist(false);
 }
 
 void serviceControlCore() {
@@ -2130,6 +2132,9 @@ bool processAction(const char* action, JsonVariantConst payload, String& error) 
     return false;
   }
   serviceControl();
+  // Primeiro comanda o relé para OFF; depois grava o estado para que uma
+  // queda de energia não restaure o modo anterior.
+  if (!systemOn) persistNow();
   return true;
 }
 
@@ -2372,9 +2377,9 @@ doc["manual"] = manualMode;
   return body;
 }
 
-// Envia ao painel a confirmação (executado/recusado) dos comandos. Se a rede falhar,
-// guarda a confirmação e tenta de novo no próximo ciclo (até 6 vezes), para o painel
-// não ficar com o comando "aguardando" depois de a placa já ter executado.
+// Envia ao painel a confirmação (executado/recusado) dos comandos. Em falhas de rede,
+// conserva a confirmação em RAM para tentar novamente; se ela se perder num reinício,
+// a API ainda mantém o comando pendente e a placa pode reaplicá-lo idempotentemente.
 void cloudFlushAcks() {
   static RemoteResult held;
   static bool haveHeld = false;
@@ -2419,15 +2424,11 @@ void cloudWorker(void*) {
             strlcpy(item.id, command["id"] | "", sizeof(item.id));
             strlcpy(item.action, command["action"] | "", sizeof(item.action));
             serializeJson(command["payload"], item.payload, sizeof(item.payload));
-            if (item.id[0] && cloudCommandQueue && xQueueSend(cloudCommandQueue, &item, 0) == pdTRUE) {
-              StaticJsonDocument<192> received;
-              received["id"] = item.id;
-              received["stage"] = "received";
-              received["ok"] = true;
-              String serialized;
-              serializeJson(received, serialized);
-              cloudOnline = cloudRequest("POST", "/api/device/ack", serialized, result);
-            }
+            // Não marcar "received" antes de executar: a API continuaria devolvendo
+            // apenas comandos "pending", então uma confirmação perdida poderia
+            // deixar este comando preso até expirar. O status muda para executado
+            // somente após serviceCloudCommands() concluir e enviar o ACK final.
+            if (item.id[0] && cloudCommandQueue) xQueueSend(cloudCommandQueue, &item, 0);
           }
           cloudOnline = true;
         } else cloudOnline = false;
@@ -2454,9 +2455,13 @@ void serviceCloudCommands() {
     String error;
     result.ok = !parseError && processAction(command.action, payload.as<JsonVariantConst>(), error);
     if (!result.ok) strlcpy(result.error, parseError ? "Payload remoto invalido" : error.c_str(), sizeof(result.error));
-    preferences.begin("hidro", false);
-    preferences.putString("lastCmd", command.id);
-    preferences.end();
+    // Só memoriza execuções bem-sucedidas. Se a ação foi recusada e o ACK final
+    // falhar, a API a reenviará como pending e a placa poderá recusá-la de novo.
+    if (result.ok) {
+      preferences.begin("hidro", false);
+      preferences.putString("lastCmd", command.id);
+      preferences.end();
+    }
   }
   if (cloudResultQueue) xQueueSend(cloudResultQueue, &result, 0);
   Serial.printf("Nuvem comando %s: %s\n", command.action, result.ok ? "executado" : "recusado");

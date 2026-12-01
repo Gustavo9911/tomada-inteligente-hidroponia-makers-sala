@@ -56,9 +56,6 @@
     if (device.manual === false) return 'auto';
     return null;
   }
-  // Exibição invertida para acompanhar os botões trocados no painel.
-  function displayMode(mode) { return mode === 'on' ? 'off' : mode === 'off' ? 'on' : mode; }
-  function displayBool(value) { return typeof value === 'boolean' ? !value : value; }
   // Qualquer dado vindo da placa/nuvem é normalizado antes de ser usado: tipos errados viram "indisponível"
   // em vez de quebrar a tela (e nada é interpretado como HTML).
   const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -179,7 +176,7 @@
     const age = lastSeen ? Date.now() - new Date(lastSeen).getTime() : Infinity;
     const connected = state.lastPayloadSource === 'ble' ? state.bleConnected : (age >= 0 && age < 45000);
     const waitingForClock = connected && device.timeSynced === false;
-    const mode = deviceMode(device), shownMode = displayMode(mode), shownPump = displayBool(device.pump);
+    const mode = deviceMode(device);
     const items = [...rowsRoot.querySelectorAll('.schedule-row')].map((row, index) => {
       const startText = row.querySelector('input[name^="start"]').value, stopText = row.querySelector('input[name^="stop"]').value;
       const start = hhmmToSec(startText), stop = hhmmToSec(stopText);
@@ -193,7 +190,7 @@
       if (inWindow) {
         item.remaining = start < stop ? stop - now : (now >= start ? 86400 - now + stop : stop - now);
         if (device.levelSensor === true && device.low === true) { item.status = 'blocked'; item.label = 'Bloqueado · nível baixo'; }
-        else if (shownPump === true) { item.status = 'running'; item.label = `Rodando agora · faltam ${fmtDuration(item.remaining)}`; }
+        else if (device.pump === true) { item.status = 'running'; item.label = `Rodando agora · faltam ${fmtDuration(item.remaining)}`; }
         else { item.status = 'running'; item.label = 'Na janela agora'; }
       } else {
         item.delta = (start - now + 86400) % 86400;
@@ -218,7 +215,7 @@
     const first = active[0], last = active[active.length - 1];
     const loopLine = active.length > 1 ? `Ao terminar o último horário (${last.name}, ${last.stopText}), a fila recomeça no ${first.name} (${first.startText}).` : active.length === 1 ? 'Esse horário se repete todos os dias.' : '';
     const hasData = device.pump !== undefined;
-    const modeLabel = shownMode === 'off' ? 'desligado' : shownMode === 'on' ? 'ligado (manual)' : shownMode === 'auto' ? 'automático' : 'desconhecido';
+    const modeLabel = mode === 'off' ? 'desligado' : mode === 'on' ? 'ligado (manual)' : mode === 'auto' ? 'automático' : 'desconhecido';
     const newest = (state.lastPayload && state.lastPayload.commands || [])[0];
     const halted = Boolean(newest && newest.action === 'off' && String(newest.halt) === 'true' && newest.status === 'executed');
     let title = '', text = '', tone = '';
@@ -226,10 +223,10 @@
     else if (!hasData) { title = 'Aguardando a ESP32'; text = 'Ainda não chegou nenhum estado do dispositivo. Quando ela se conectar, o que está acontecendo aparece aqui.'; tone = 'warn'; }
     else if (now === null && waitingForClock) { title = 'Conectado · horário não sincronizado'; text = `A ESP32 está conectada, mas ainda não sincronizou o relógio. A fila automática não pode confirmar nem executar horários até a sincronização. Último modo: ${modeLabel}.`; tone = 'warn'; }
     else if (now === null) { title = 'Sem comunicação recente'; text = `Último modo conhecido: ${modeLabel}. Não dá para confirmar o que está rodando agora.`; tone = 'warn'; }
-    else if (shownMode === 'off') { title = 'Sistema desligado'; text = 'Bomba indicada como desligada e fila pausada. Toque em Ligar para liberar o modo Automático.'; }
-    else if (shownMode === 'on') {
+    else if (mode === 'off') { title = 'Sistema desligado'; text = 'Tudo parado: bomba desligada e fila pausada. Toque em Ligar para liberar o modo Automático.'; }
+    else if (mode === 'on') {
       title = 'Sistema ligado · modo manual';
-      text = shownPump ? 'Bomba indicada como ligada. Sem chave boia, o modo manual para após 30 minutos. Toque em Automático para iniciar a fila de horários.' : 'Bomba indicada como desligada. Toque em Ligar para acioná-la ou em Automático para iniciar a fila.';
+      text = device.pump ? 'Bomba funcionando agora. Por segurança (ainda sem chave boia) ela para sozinha após 30 minutos. Toque em Automático para iniciar a fila de horários.' : 'Bomba parada por segurança (passou o limite de 30 minutos). O sistema continua ligado: toque em Ligar para religar a bomba ou em Automático para iniciar a fila.';
     } else if (mode === 'auto') {
       if (!active.length) { title = 'Automático ativado · sem horários'; text = 'Nenhum horário ativo na fila. Marque pelo menos um como Ativo e salve para a fila começar.'; tone = 'warn'; }
       else if (running && running.status === 'blocked') { title = 'Automático · bomba bloqueada'; text = `${running.name} está na janela, mas a bomba está bloqueada por nível baixo.`; tone = 'warn'; }
@@ -254,7 +251,7 @@
     if (!hasData || (now === null && !waitingForClock)) { box.classList.add('warn'); line(active.length ? 'Sem comunicação recente com a ESP32: não dá para confirmar qual horário está rodando agora.' : 'Nenhum horário ativo na fila.'); }
     else if (waitingForClock) { box.classList.add('warn'); line('ESP32 conectada, mas sem horário sincronizado. A fila não executa até o relógio ser sincronizado.'); }
     else if (!active.length) { line('Nenhum horário ativo na fila.'); }
-    else if (shownMode !== 'auto') { box.classList.add('warn'); line(shownMode === 'off' ? 'Sistema desligado: a fila está parada.' : 'Sistema ligado em modo manual: a fila está parada. Toque em Automático para iniciar.'); line(`${active.length} ${active.length === 1 ? 'horário ativo' : 'horários ativos'} na fila.`); }
+    else if (mode !== 'auto') { box.classList.add('warn'); line(mode === 'off' ? 'Sistema desligado: a fila está parada.' : 'Sistema ligado em modo manual: a fila está parada. Toque em Automático para iniciar.'); line(`${active.length} ${active.length === 1 ? 'horário ativo' : 'horários ativos'} na fila.`); }
     else {
       if (running && running.status === 'running') { box.classList.add('running'); line(`▶ Rodando agora: ${running.name} · ${running.startText} → ${running.stopText} · faltam ${fmtDuration(running.remaining)}`); }
       else if (running) { box.classList.add('warn'); line(`${running.name} está na janela, mas a bomba está bloqueada por nível baixo.`); }
@@ -277,7 +274,7 @@
     renderSchedules(current); markScheduleDirty();
   }
   function actionText(command) {
-    const names = { on: 'Desligou o sistema · tudo parado', off: 'Ligou o sistema · bomba em modo manual', auto: 'Ativou o modo automático · fila em execução', schedules: 'Salvou a agenda de horários' };
+    const names = { on: 'Ligou o sistema · bomba em modo manual', off: 'Desligou o sistema · tudo parado', auto: 'Ativou o modo automático · fila em execução', schedules: 'Salvou a agenda de horários' };
     if (command.action === 'off' && String(command.halt) === 'true') return 'Desligou a placa ESP32 e o relé · modo economia';
     return names[command.action] || `Comando ${command.action}`;
   }
@@ -315,9 +312,9 @@
     let tone = 'unknown', title = 'Relé: aguardando a ESP32', text = 'Ainda não chegou o estado do relé.';
     if (hasData && device.relay === undefined) { title = 'Relé: sem informação'; text = 'Atualize o firmware da placa para o painel mostrar o estado do relé.'; }
     else if (hasData) {
-      const on = displayBool(device.relay) === true, pumpOn = displayBool(device.pump) === true, mismatch = on !== pumpOn;
-      if (mismatch) { tone = 'warn'; title = 'Relé com divergência'; text = `A bomba foi indicada como ${pumpOn ? 'ligada' : 'desligada'}, mas o relé aparece ${on ? 'ativado' : 'desativado'}. Os contatos físicos não são medidos.`; }
-      else { tone = on ? 'on' : 'off'; title = on ? 'Relé ATIVADO' : 'Relé DESATIVADO'; text = `Estado exibido invertido conforme os botões do painel. Leitura original do GPIO 23: ${device.relay ? 'ativado' : 'desativado'}; contatos físicos não são medidos.`; }
+      const on = device.relay === true, mismatch = device.relay !== device.pump;
+      if (mismatch) { tone = 'warn'; title = 'Relé com divergência'; text = `A bomba foi comandada para ${device.pump ? 'ligada' : 'desligada'}, mas o relé está ${on ? 'ativado' : 'desativado'}. A placa tenta corrigir sozinha.`; }
+      else { tone = on ? 'on' : 'off'; title = on ? 'Relé ATIVADO' : 'Relé DESATIVADO'; text = on ? 'Sinal de acionamento ativo no GPIO 23. O painel não mede os contatos físicos.' : 'Sinal de acionamento inativo no GPIO 23. O painel não mede os contatos físicos.'; }
       if (!fresh) { tone = 'unknown'; title += ' (último estado conhecido)'; text = 'Sem comunicação recente com a ESP32: não dá para confirmar o relé agora.'; }
       else text += ' Estado lógico lido no GPIO 23 da ESP32; não confirma o contato físico.';
     }
@@ -342,10 +339,10 @@
     const fresh = source === 'ble' || age < 45000;
     const remotePill = $('remotePill'); if (remotePill) { remotePill.classList.toggle('online', fresh); remotePill.classList.toggle('offline', !fresh); const label = remotePill.querySelector('span'); if (label) label.textContent = fresh ? 'ESP32 conectado' : 'Dispositivo offline'; }
     setClass('staleBanner', 'hidden', fresh);
-    safeText('pumpState', device.pump === undefined ? 'Aguardando estado' : displayBool(device.pump) ? 'Bomba ligada' : 'Bomba desligada');
-    const mode = deviceMode(device), shownMode = displayMode(mode);
-    safeText('modeState', shownMode === 'off' ? 'Sistema desligado · tudo parado' : shownMode === 'on' ? 'Sistema ligado · modo manual' : shownMode === 'auto' ? 'Modo automático · fila de horários' : 'Modo não confirmado');
-    safeText('controlMode', shownMode === 'off' ? 'Desligado' : shownMode === 'on' ? 'Ligado (manual)' : shownMode === 'auto' ? 'Automático' : 'Aguardando estado');
+    safeText('pumpState', device.pump ? 'Bomba ligada' : device.pump === false ? 'Bomba desligada' : 'Aguardando estado');
+    const mode = deviceMode(device);
+    safeText('modeState', mode === 'off' ? 'Sistema desligado · tudo parado' : mode === 'on' ? 'Sistema ligado · modo manual' : mode === 'auto' ? 'Modo automático · fila de horários' : 'Modo não confirmado');
+    safeText('controlMode', mode === 'off' ? 'Desligado' : mode === 'on' ? 'Ligado (manual)' : mode === 'auto' ? 'Automático' : 'Aguardando estado');
     const autoButton = document.querySelector('[data-command="auto"]');
     if (autoButton && !state.busy) { const locked = mode !== 'on' && mode !== 'auto'; autoButton.disabled = locked; autoButton.title = locked ? 'Ligue o sistema primeiro para liberar o modo automático' : ''; }
     document.querySelectorAll('[data-command]').forEach(b => b.classList.toggle('is-active', b.dataset.command === mode || (b.dataset.command === 'on' && mode === 'on')));
