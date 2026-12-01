@@ -26,7 +26,7 @@ Na mesma pasta do sketch devem estar:
 
 | Módulo | Conexão ESP32 | Alimentação / observação |
 |---|---|---|
-| Entrada `IN` do relé | GPIO 23 | Relé ativo em LOW no firmware; módulo compatível com lógica de 3,3 V. |
+| Entrada `IN` do relé | GPIO 23 | Firmware configurado para relé ativo em LOW. O estado mostrado confirma apenas o nível lógico no pino. |
 | DHT22 `DATA` | GPIO 4 | VCC em 3,3 V e GND comum. DHT22 sem placa pode precisar de resistor pull-up 4,7–10 kΩ entre DATA e 3,3 V. |
 | Chave boia (ainda não instalada) | GPIO 5 e GND | `INPUT_PULLUP`; a configuração atual usa `LEVEL_SENSOR_INSTALLED 0`, portanto não há proteção por nível ativa. |
 | Buzzer ativo | GPIO 18 e GND | Pulso intermitente sem `delay()`. Use transistor se o buzzer exceder a corrente segura do GPIO. |
@@ -47,7 +47,7 @@ A carga da bomba deve passar pelos contatos `COM` e `NO` do relé, de forma que 
 4. Instale as bibliotecas indicadas na seção 2. Clique em **Verificar** para compilar.
 5. Com a bomba desenergizada, clique em **Carregar**. Se aparecer `Connecting...`, pressione e mantenha `BOOT` até a gravação começar; solte depois.
 6. Abra o **Monitor Serial** em `115200 baud` e pressione `EN/RESET`. Não compartilhe registros que possam expor dados privados.
-7. A placa inicia a agenda local, sensores, painel, BLE e tentativa de conexão Wi-Fi. A sincronização NTP usa horário de Brasília (BRT, UTC−3). Sem internet, o relógio não fica sincronizado e a agenda por hora não pode ser considerada confiável até sincronizar.
+7. A placa inicia a agenda local, sensores, painel, BLE e tentativa de conexão Wi-Fi. A sincronização NTP usa horário de Brasília (BRT, UTC−3). Sem internet, o relógio pode ficar sem sincronização; conecte ao painel remoto HTTPS por Bluetooth LE para ajustar usando a hora do celular. Até a ESP32 confirmar `timeSynced=true`, a automação mantém a bomba desligada.
 
 ## 5. Acesso por Wi-Fi
 
@@ -63,7 +63,7 @@ Se a estação não conectar em até 30 segundos, o firmware inicia o AP `Hidrop
 
 O dispositivo anuncia o nome `Hidroponia-ESP32`. No painel remoto servido em HTTPS, use **Conectar por Bluetooth** em um navegador compatível (por exemplo, Chrome/Edge em aparelho com suporte a Web Bluetooth). Aceite a seleção do dispositivo. Algumas combinações de iOS, navegador e sistema operacional não disponibilizam Web Bluetooth; nesse caso use Android compatível ou um cliente BLE como nRF Connect.
 
-O BLE é comunicação local de curto alcance, independente da conexão com a nuvem. O serviço GATT e os UUIDs, permissões e formato JSON estão documentados na seção **BLE GATT** do `README.md`. Comandos BLE passam pelo mesmo controle de nível de água; nível baixo bloqueia a partida.
+O BLE é comunicação local de curto alcance, independente da conexão com a nuvem. O serviço GATT e os UUIDs, permissões e formato JSON estão documentados na seção **BLE GATT** do `README.md`. Comandos BLE passam pelo mesmo controle de nível de água; nível baixo bloqueia a partida. Ao conectar, se a placa estiver sem hora, o painel solicita a senha de controle BLE e envia a hora do celular; confira a confirmação antes de testar os horários.
 
 ## 7. Como o Vercel se vincula à placa
 
@@ -101,7 +101,7 @@ O ESP32 envia telemetria e consulta comandos pela internet. A nuvem não energiz
 | Não conecta ao roteador | Confirme SSID/senha e rede 2,4 GHz no arquivo privado; AP aparece após 30 s. |
 | Painel remoto mostra offline | Verifique Wi-Fi com internet, hora/CA TLS, token pareado nos dois lados e recepção de telemetria. Não publique token em logs. |
 | DHT22 indisponível | Confira DATA no GPIO 4, VCC 3,3 V, GND e pull-up; aguarde a amostragem de 2,5 s. |
-| Relé liga ao contrário | Confirme que o módulo é compatível com lógica ativa em LOW usada no firmware e teste sem bomba. |
+| Relé liga ao contrário ou a placa reinicia | O firmware está configurado para módulo ativo em LOW. Desconecte a bomba, confira VCC do módulo em 5 V e GND comum; teste o clique/indicador sem carga. Um relé acionado pode causar queda de tensão se a fonte ou a fiação estiverem inadequadas. |
 | Bomba não liga | Verifique agenda/modo manual, fonte e fiação do módulo. A proteção de nível só está ativa quando a boia estiver instalada e `LEVEL_SENSOR_INSTALLED` estiver em `1`. |
 | Bluetooth não aparece no site | Use HTTPS e aparelho/navegador que ofereça Web Bluetooth; confirme que o dispositivo está ligado e anunciando. |
 

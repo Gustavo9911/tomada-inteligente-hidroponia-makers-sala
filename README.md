@@ -33,7 +33,7 @@ O ESP32 permanece como autoridade do estado físico. A agenda e a proteção fun
 
 ## Horários programados
 
-O painel começa sem períodos fictícios. **Adicionar horário** cria uma linha com controles para ativar/desativar e campos separados **Ligar** e **Desligar**; é possível cadastrar, remover e editar até oito períodos. Os horários precisam ser diferentes. **Salvar horários** persiste a programação em `Preferences` na ESP32. Pela nuvem, a solicitação fica na fila por até sete dias enquanto a placa estiver offline e a tela só indica aplicação confirmada depois do retorno da ESP32.
+O painel começa sem períodos fictícios. **Adicionar horário** cria uma linha com controles para ativar/desativar e campos separados **Ligar** e **Desligar**; é possível cadastrar, remover e editar até 34 períodos. Os horários precisam ser diferentes. **Salvar horários** persiste a programação em um bloco de `Preferences` na ESP32 e informa falhas de gravação. Pela nuvem, a solicitação fica na fila por até sete dias enquanto a placa estiver offline e a tela só indica aplicação confirmada depois do retorno da ESP32.
 
 ## Firmware local
 
@@ -42,7 +42,7 @@ O painel começa sem períodos fictícios. **Adicionar horário** cria uma linha
 | Elemento | Conexão | Notas |
 |---|---|---|
 | ESP32 DevKit WROOM-32 | — | O código usa Wi-Fi e BLE integrados. |
-| Entrada `IN` do relé | GPIO 23 | Relé ativo em LOW conforme o firmware recebido. |
+| Entrada `IN` do relé | GPIO 23 | Firmware configurado para relé ativo em LOW. O painel mostra o sinal no pino, não confirma os contatos físicos. |
 | DHT22 `DATA` | GPIO 4 | Alimentar em 3,3 V; usar pull-up de 4,7–10 kΩ se o módulo não tiver. |
 | Chave boia (ainda não instalada) | GPIO 5 e GND | `INPUT_PULLUP`; o firmware está com `LEVEL_SENSOR_INSTALLED 0`, então essa entrada ainda não protege a bomba. |
 | Buzzer ativo | GPIO 18 e GND | O firmware pulsa 250 ms ligado / 750 ms desligado durante nível baixo, sem `delay()`. Use transistor se o buzzer exigir mais corrente que o GPIO pode fornecer. |
@@ -92,8 +92,10 @@ Nome anunciado: `Hidroponia-ESP32`.
 | `7b4a0002-7f3a-4b69-9f33-3a4f8c2c1000` | Read, Notify | JSON compacto de estado: bomba, nível, modo, sensores, ciclos, tempo, rede e NTP. Os períodos BLE são tuplas `[used, enabled, ligar, desligar]`. |
 | `7b4a0003-7f3a-4b69-9f33-3a4f8c2c1000` | Write, Write Without Response | Um comando JSON. O callback apenas enfileira; o `loop()` executa e verifica a proteção. |
 | `7b4a0004-7f3a-4b69-9f33-3a4f8c2c1000` | Read, Notify | Confirmação JSON da última solicitação. |
+| `7b4a0005-7f3a-4b69-9f33-3a4f8c2c1000` | Read | Agenda compacta: 10 caracteres por período cadastrado. |
+| `7b4a0006-7f3a-4b69-9f33-3a4f8c2c1000` | Read | Hora, temperatura, umidade e revisão em texto delimitado por `|`. |
 
-Comandos de controle: `{"id":"UUID-DO-CLIENTE","action":"on"}`, ou `off`, `auto`. Para enviar programação, envie oito itens no formato `{"used":true,"enabled":true,"start":"08:00","stop":"08:15"}`; itens sem horário cadastrado usam `used:false`, `enabled:false`, `start:"00:00"`, `stop:"00:00"`. `used` mantém linhas desativadas visíveis na tela; `enabled` decide se a janela efetivamente aciona a bomba. Horários seguem `HH:MM` e ligar/desligar devem ser diferentes. A confirmação tem `{ "id": "...", "ok": true, "executed": true }`; em rejeição inclui `error`. IDs BLE já executados são persistidos para ignorar reenvios duplicados.
+Comandos de controle: `{"id":"UUID-DO-CLIENTE","action":"on"}`, ou `off`, `auto`. O comando `time` recebe `payload: {"epoch": <segundos UTC>}` e ajusta o relógio, autenticado pela senha BLE; o painel HTTPS envia a hora do celular quando detecta `timeSynced:false`. Para enviar programação, envie exatamente 34 itens no formato `{"used":true,"enabled":true,"start":"08:00","stop":"08:15"}`; itens sem horário cadastrado usam `used:false`, `enabled:false`, `start:"00:00"`, `stop:"00:00"`. `used` mantém linhas desativadas visíveis na tela; `enabled` decide se a janela efetivamente aciona a bomba. Horários seguem `HH:MM` e ligar/desligar devem ser diferentes. A confirmação tem `{ "id": "...", "ok": true, "executed": true }`; em rejeição inclui `error`. IDs BLE já executados são persistidos para ignorar reenvios duplicados.
 
 O painel remoto inclui conexão Web Bluetooth. O navegador precisa oferecer Web Bluetooth e uma origem segura (HTTPS; Chrome/Edge em plataforma compatível). O painel local servido por HTTP em IP privado não é considerado contexto seguro por vários navegadores. Nesse caso, utilize um cliente BLE como nRF Connect ou um aplicativo próprio com esses UUIDs e JSON. A compatibilidade real depende do aparelho; ainda não foi testada em hardware nesta entrega.
 
@@ -105,7 +107,7 @@ Sem conectar a carga elétrica, confira:
 2. `/ping` e `/teste` pelo mesmo IP mostrado no serial; isso separa rede de autenticação/painel.
 3. Login e sessão; consulte `/api/status` apenas após autenticar.
 4. DHT22 com leitura indisponível em desconexão e valores após a leitura válida; a amostragem é a cada 2,5 s.
-5. Configure dois horários próximos e confira que o sistema opera com a página fechada.
+5. Confirme `timeSynced=true`; quando necessário, sincronize pelo painel HTTPS conectado por Bluetooth. Teste uma janela curta: bomba ligada no horário inicial, desligada exatamente no horário final, e repita com horário atravessando meia-noite. Feche a página para confirmar que a agenda continua no ESP32.
 6. A proteção por nível só poderá ser testada depois de instalar a boia, mudar `LEVEL_SENSOR_INSTALLED` para `1` e validar a ligação sem carga de rede.
 7. Confira persistência dos 34 horários, ciclos e tempo após reinício.
 8. Teste BLE em aparelho compatível: localizar, conectar, ler característica de estado, enviar `off`, confirmar o mesmo ID e desconectar. Para `on`, teste com nível seguro e carga de baixa tensão no lugar da bomba.
@@ -125,4 +127,4 @@ Registre por vários dias temperatura, umidade, horários, tempo real de acionam
 
 ## Acesso remoto
 
-Consulte [cloud/README.md](cloud/README.md) para manutenção da integração. O firmware e o arquivo privado `HydroSecrets.h` estão preparados para a Vercel; ainda não foram gravados nem testados em uma placa. A automação e os horários persistidos são locais, mas dependem de hora válida; após reiniciar sem internet, a agenda não liga a bomba até sincronizar o relógio. A proteção contra nível baixo está desativada enquanto a boia não estiver instalada.
+Consulte [cloud/README.md](cloud/README.md) para manutenção da integração. O firmware e o arquivo privado `HydroSecrets.h` estão preparados para a Vercel; ainda não foram gravados nem testados em uma placa. A automação e os horários persistidos são locais, mas dependem de hora válida. A ESP32 tenta NTP pela internet; se ficar sem hora, conecte o painel HTTPS por Bluetooth LE para ajustar o relógio usando a hora do celular. Até a confirmação da hora, a agenda fica parada por segurança. A proteção contra nível baixo está desativada enquanto a boia não estiver instalada.

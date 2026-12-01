@@ -24,6 +24,7 @@
 #include <Preferences.h>
 #include <DHT.h>
 #include <time.h>
+#include <sys/time.h>
 #include <esp_system.h>
 #include <esp_bt.h>
 #include <esp_task_wdt.h>
@@ -101,8 +102,8 @@ const int LOW_LEVEL_READING = LOW;
 // false = bomba desligada
 // true  = bomba ligada
 //
-// Se o seu módulo for RELAY ACTIVE LOW, deixe true.
-// Se for ACTIVE HIGH, coloque false.
+// O módulo instalado aciona com nível LOW (conforme a medição relatada).
+// Confirme a lógica do seu módulo sem bomba/carga conectada antes do uso.
 const bool RELAY_ACTIVE_LOW = true;
 
 // ============================================================
@@ -356,11 +357,22 @@ async function saveSchedules() {
     const button = document.getElementById("saveSchedulesButton"); button.disabled = true;
     document.getElementById("scheduleStatus").textContent = "Salvando horários…";
     const result = await api("/api/schedules", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body });
-    if (result && result.ok) { schedulesDirty = false; document.getElementById("scheduleStatus").textContent = "Horários gravados no ESP32."; toast("Horários gravados no ESP32."); }
-    else if (result) toast(result.error || "Falha ao gravar os horários.", true);
-    update();
-    button.disabled = false;
-  } catch (error) { toast("Não foi possível salvar os horários.", true); }
+    if (result && result.ok) {
+      schedulesDirty = false;
+      document.getElementById("scheduleStatus").textContent = "Horários gravados no ESP32.";
+      toast("Horários gravados no ESP32.");
+      update();
+    } else if (result) {
+      document.getElementById("scheduleStatus").textContent = "Falha ao gravar; os campos continuam disponíveis para tentar novamente.";
+      toast(result.error || "Falha ao gravar os horários.", true);
+    }
+  } catch (error) {
+    document.getElementById("scheduleStatus").textContent = "Falha ao salvar; revise a conexão e tente novamente.";
+    toast("Não foi possível salvar os horários.", true);
+  } finally {
+    const button = document.getElementById("saveSchedulesButton");
+    if (button) button.disabled = false;
+  }
 }
 
 function readScheduleRows() {
@@ -423,9 +435,9 @@ async function update() {
     "metric-value " + (data.pump ? "ok" : "");
   document.getElementById("relayInfo").textContent =
     data.relay === true
-      ? "Relé ATIVADO · contato fechado, a bomba está recebendo energia"
+      ? "Relé ATIVADO · nível lógico de acionamento no GPIO 23"
       : data.relay === false
-        ? "Relé DESATIVADO · contato aberto, a bomba está sem energia"
+        ? "Relé DESATIVADO · nível lógico inativo no GPIO 23"
         : "Relé: sem informação";
   if (data.relay !== undefined && data.relay !== data.pump) {
     document.getElementById("relayInfo").textContent += " · ATENÇÃO: o relé não está como o comando";
@@ -873,96 +885,73 @@ void checkpointPumpTime() {
 // MEMÓRIA
 // ============================================================
 
-void saveSlots() {
-
-  preferences.begin(
-    "hidro",
-    false);
-
-  for (uint8_t i = 0;
-       i < SLOT_COUNT;
-       i++) {
-
-    String key =
-      "slot" + String(i);
-
-    preferences.putBool(
-      (key + "us").c_str(),
-      slots[i].used);
-
-    preferences.putBool(
-      (key + "en").c_str(),
-      slots[i].enabled);
-
-    preferences.putUChar(
-      (key + "sh").c_str(),
-      slots[i].startHour);
-
-    preferences.putUChar(
-      (key + "sm").c_str(),
-      slots[i].startMinute);
-
-    preferences.putUChar(
-      (key + "eh").c_str(),
-      slots[i].stopHour);
-
-    preferences.putUChar(
-      (key + "em").c_str(),
-      slots[i].stopMinute);
+bool saveSlots() {
+  // Uma única gravação evita consumir centenas de entradas NVS (34 x 6 chaves).
+  uint8_t packed[SLOT_COUNT * 6];
+  for (uint8_t i = 0; i < SLOT_COUNT; ++i) {
+    const uint8_t p = i * 6;
+    packed[p] = slots[i].used ? 1 : 0;
+    packed[p + 1] = slots[i].enabled ? 1 : 0;
+    packed[p + 2] = slots[i].startHour;
+    packed[p + 3] = slots[i].startMinute;
+    packed[p + 4] = slots[i].stopHour;
+    packed[p + 5] = slots[i].stopMinute;
   }
-
+  preferences.begin("hidro", false);
+  const size_t written = preferences.putBytes("slotsV2", packed, sizeof(packed));
   preferences.end();
+  return written == sizeof(packed);
 }
 
 // ------------------------------------------------------------
 
 void loadConfiguration() {
+  uint8_t packed[SLOT_COUNT * 6] = { 0 };
+  bool packedValid = false;
+  bool migrateLegacy = false;
+  preferences.begin("hidro", true);
+  if (preferences.getBytesLength("slotsV2") == sizeof(packed) &&
+      preferences.getBytes("slotsV2", packed, sizeof(packed)) == sizeof(packed)) {
+    packedValid = true;
+    for (uint8_t i = 0; i < SLOT_COUNT; ++i) {
+      const uint8_t p = i * 6;
+      if (packed[p] > 1 || packed[p + 1] > 1 || packed[p + 2] > 23 ||
+          packed[p + 3] > 59 || packed[p + 4] > 23 || packed[p + 5] > 59 ||
+          (packed[p] && packed[p + 2] == packed[p + 4] && packed[p + 3] == packed[p + 5])) {
+        packedValid = false;
+        break;
+      }
+    }
+  }
 
-  preferences.begin(
-    "hidro",
-    true);
-
-  for (uint8_t i = 0;
-       i < SLOT_COUNT;
-       i++) {
-
-    String key =
-      "slot" + String(i);
-
-    const bool hasSavedTimes = preferences.isKey((key + "sh").c_str());
-
-    slots[i].enabled =
-      preferences.getBool(
-        (key + "en").c_str(),
-        false);
-
-    slots[i].startHour =
-      preferences.getUChar(
-        (key + "sh").c_str(),
-        0);
-
-    slots[i].startMinute =
-      preferences.getUChar(
-        (key + "sm").c_str(),
-        0);
-
-    slots[i].stopHour =
-      preferences.getUChar(
-        (key + "eh").c_str(),
-        0);
-
-    slots[i].stopMinute =
-      preferences.getUChar(
-        (key + "em").c_str(),
-        0);
-
-    // Migra a configuração antiga: horários ativos permanecem; os oito
-    // valores padrão antigos passam a representar slots ainda vazios.
-    if (preferences.isKey((key + "us").c_str())) {
-      slots[i].used = preferences.getBool((key + "us").c_str(), false);
-    } else {
-      const bool oldDefault = hasSavedTimes && slots[i].startHour == 8 && slots[i].startMinute == 0 && slots[i].stopHour == 8 && slots[i].stopMinute == 15;
-      slots[i].used = slots[i].enabled || (hasSavedTimes && !oldDefault);
+  if (packedValid) {
+    for (uint8_t i = 0; i < SLOT_COUNT; ++i) {
+      const uint8_t p = i * 6;
+      slots[i] = { packed[p] != 0, packed[p + 1] != 0,
+                   packed[p + 2], packed[p + 3], packed[p + 4], packed[p + 5] };
+    }
+  } else {
+    migrateLegacy = true;
+    for (uint8_t i = 0; i < SLOT_COUNT; ++i) {
+      String key = "slot" + String(i);
+      const bool hasSavedTimes = preferences.isKey((key + "sh").c_str());
+      slots[i].enabled = preferences.getBool((key + "en").c_str(), false);
+      slots[i].startHour = preferences.getUChar((key + "sh").c_str(), 0);
+      slots[i].startMinute = preferences.getUChar((key + "sm").c_str(), 0);
+      slots[i].stopHour = preferences.getUChar((key + "eh").c_str(), 0);
+      slots[i].stopMinute = preferences.getUChar((key + "em").c_str(), 0);
+      // Compatibilidade com a versão antiga, que não distinguia slot vazio.
+      if (preferences.isKey((key + "us").c_str())) {
+        slots[i].used = preferences.getBool((key + "us").c_str(), false);
+      } else {
+        const bool oldDefault = hasSavedTimes && slots[i].startHour == 8 && slots[i].startMinute == 0 && slots[i].stopHour == 8 && slots[i].stopMinute == 15;
+        slots[i].used = slots[i].enabled || (hasSavedTimes && !oldDefault);
+      }
+      if (slots[i].startHour > 23 || slots[i].startMinute > 59 || slots[i].stopHour > 23 || slots[i].stopMinute > 59 ||
+          (slots[i].used && slots[i].startHour == slots[i].stopHour && slots[i].startMinute == slots[i].stopMinute)) {
+        slots[i] = { false, false, 0, 0, 0, 0 };
+      }
+      slots[i].enabled = slots[i].used && slots[i].enabled;
     }
   }
 
@@ -974,6 +963,7 @@ void loadConfiguration() {
   manualRequest = false;  // depois de reiniciar, a bomba manual só liga se mandarem Ligar de novo
 
   preferences.end();
+  if (migrateLegacy && !saveSlots()) Serial.println("ERRO: não foi possível migrar/gravar a agenda na flash.");
 }
 
 // ============================================================
@@ -1969,12 +1959,14 @@ void handleSchedules() {
     }
   }
 
-  memcpy(
-    slots,
-    candidate,
-    sizeof(slots));
-
-  saveSlots();
+  ScheduleSlot previous[SLOT_COUNT];
+  memcpy(previous, slots, sizeof(slots));
+  memcpy(slots, candidate, sizeof(slots));
+  if (!saveSlots()) {
+    memcpy(slots, previous, sizeof(slots));
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"Falha ao gravar a agenda na flash\"}");
+    return;
+  }
 
   addHistory(
     "Horarios atualizados");
@@ -2060,7 +2052,25 @@ void handleControl() {
 // Toda interface chama este executor; o nível baixo é verificado novamente
 // dentro de setPump(), que é a barreira final antes de escrever o GPIO.
 bool processAction(const char* action, JsonVariantConst payload, String& error) {
-  if (strcmp(action, "on") == 0) {
+  if (strcmp(action, "time") == 0) {
+    if (!payload["epoch"].is<uint64_t>()) {
+      error = "Horario recebido pelo Bluetooth invalido";
+      return false;
+    }
+    const uint64_t epoch = payload["epoch"].as<uint64_t>();
+    if (epoch < 1700000000ULL || epoch > 4102444800ULL) {
+      error = "Horario fora do intervalo permitido";
+      return false;
+    }
+    struct timeval tv;
+    tv.tv_sec = (time_t)epoch;
+    tv.tv_usec = 0;
+    if (settimeofday(&tv, nullptr) != 0) {
+      error = "A ESP32 nao conseguiu ajustar o relogio";
+      return false;
+    }
+    addHistory("Relogio sincronizado pelo Bluetooth");
+  } else if (strcmp(action, "on") == 0) {
     if (waterLow) {
       error = "Nivel baixo: comando recusado pelo ESP32";
       return false;
@@ -2124,8 +2134,14 @@ bool processAction(const char* action, JsonVariantConst payload, String& error) 
         candidate[i] = { used, used && item["enabled"].as<bool>(), sh, sm, eh, em };
       }
     }
+    ScheduleSlot previous[SLOT_COUNT];
+    memcpy(previous, slots, sizeof(slots));
     memcpy(slots, candidate, sizeof(slots));
-    saveSlots();
+    if (!saveSlots()) {
+      memcpy(slots, previous, sizeof(slots));
+      error = "Falha ao gravar a agenda na flash";
+      return false;
+    }
     addHistory("Programacao atualizada");
   } else {
     error = "Comando desconhecido";

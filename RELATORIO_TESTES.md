@@ -1,10 +1,8 @@
 # Relatório de testes e segurança — Hidroponia ESP32
 
-Tudo abaixo foi executado de verdade: o firmware foi **compilado no computador** (o `.ino` inteiro, com
-ArduinoJson) e testado com componentes simulados; a API e o painel foram testados com banco e navegador
-simulados. **Nada disso substitui o teste na placa real.**
+Os números da seção **Resultados históricos** abaixo pertencem à auditoria registrada em 30/11/2026; eles não são resultados desta revisão e não foram reexecutados nesta rodada. Nesta rodada, os testes e seus resultados serão registrados na seção **Revisão de 01/12/2026**. Testes em computador ou simulações não substituem a verificação na placa real.
 
-## Resultado final
+## Resultados históricos (30/11/2026)
 
 | Parte | Testes | Falhas |
 |---|---|---|
@@ -64,6 +62,15 @@ Ligar dentro de 5 s cancela.
 - Leituras BLE ao vivo agora são mostradas como atuais mesmo quando o heartbeat na nuvem está antigo.
 - Buffers de formatação de horários ampliados para evitar truncamento se houver dado corrompido na flash.
 - Removidos dois arquivos auxiliares duplicados e sem referências (`cloud/api.js` e `cloud/api/app.js`); o helper único continua em `cloud/lib/api.js`.
+
+## Revisão de 01/12/2026
+
+- Compilação completa do `TomadaHidroponia.ino` com Arduino CLI 1.5.1 e perfil ESP32 Dev Module / flash 4 MB / Huge APP: **passou**, 1.910.767 bytes de flash e 67.948 bytes de RAM global.
+- Sintaxe JavaScript: `node --check` passou nos 12 arquivos `.js` da pasta `cloud/`.
+- `git diff --check`: passou.
+- Modelo isolado da regra da agenda: passaram 9 verificações para início inclusivo, fim exclusivo, minuto anterior ao fim, virada da meia-noite, janelas seguidas, slot 34 e relógio sem sincronização. **Isso é simulação da regra; não é execução do firmware nem teste na placa.**
+- Correção de BLE e de sincronização do relógio foi compilada/verificada estaticamente, mas ainda não foi exercitada com navegador e ESP32 físicos.
+- Não foram testados nesta rodada: gravação USB, comportamento do relé físico, bomba, sensores reais, Bluetooth/Web Bluetooth, Wi-Fi da escola ou implantação de produção. Esses itens dependem da etapa na placa real.
 
 ## O que NÃO foi possível verificar
 - O funcionamento físico do módulo/contato do relé, bomba, sensores, Bluetooth com o navegador do usuário e Wi-Fi da escola.

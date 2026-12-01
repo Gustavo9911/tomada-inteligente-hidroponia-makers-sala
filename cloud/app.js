@@ -136,10 +136,15 @@
     return (slots || []).filter(s => s.used).map(s => `1${s.enabled ? 1 : 0}${s.start.replace(':', '')}${s.stop.replace(':', '')}`).join('');
   }
   function parseCompactSchedule(text) {
+    text = String(text || '');
+    if (text.length > 340 || text.length % 10 !== 0) throw new Error('A agenda Bluetooth chegou incompleta.');
     const slots = [];
     for (let i = 0; i + 10 <= text.length; i += 10) {
       const p = text.slice(i, i + 10);
-      slots.push({ used: p[0] === '1', enabled: p[1] === '1', start: `${p.slice(2, 4)}:${p.slice(4, 6)}`, stop: `${p.slice(6, 8)}:${p.slice(8, 10)}` });
+      const start = `${p.slice(2, 4)}:${p.slice(4, 6)}`;
+      const stop = `${p.slice(6, 8)}:${p.slice(8, 10)}`;
+      if (!/^1[01]\d{8}$/.test(p) || !HHMM_RE.test(start) || !HHMM_RE.test(stop) || start === stop) throw new Error('A agenda Bluetooth contém um horário inválido.');
+      slots.push({ used: true, enabled: p[1] === '1', start, stop });
     }
     return slots;
   }
@@ -439,15 +444,7 @@
         const key = getBleKey();
         const blePayload = action === 'schedules' ? compactSchedule(payload) : payload;
         const command = { id: crypto.randomUUID(), action, ...(blePayload !== null && blePayload !== undefined ? { payload: blePayload } : {}), key };
-        const result = await bleExclusive(async () => {
-          await state.bleCommand.writeValue(new TextEncoder().encode(JSON.stringify(command)));
-          for (let attempt = 0; attempt < 20; attempt++) {
-            await new Promise(resolve => setTimeout(resolve, 150));
-            const ack = new TextDecoder().decode((await state.bleAck.readValue()).buffer);
-            try { const candidate = JSON.parse(ack); if (candidate.id === command.id) return candidate; } catch {}
-          }
-          return null;
-        });
+        const result = await exchangeBleCommand(command);
         if (result && /Senha do Bluetooth incorreta/i.test(result.error || '')) state.bleKey = '';
         if (!result || !result.ok) throw new Error(result?.error || 'O ESP32 não confirmou o comando.');
         toast('Comando confirmado pelo ESP32'); await readBleStatus();
@@ -494,19 +491,52 @@
   // Web Bluetooth só aceita UMA operação GATT por vez: tudo (leituras e escritas) passa por esta fila.
   let bleQueue = Promise.resolve();
   function bleExclusive(task) { const run = bleQueue.then(task, task); bleQueue = run.catch(() => {}); return run; }
+  async function exchangeBleCommand(command) {
+    return bleExclusive(async () => {
+      const bytes = new TextEncoder().encode(JSON.stringify(command));
+      if (bytes.length > 512) throw new Error('Comando maior que o limite BLE.');
+      if (typeof state.bleCommand.writeValueWithResponse === 'function') await state.bleCommand.writeValueWithResponse(bytes);
+      else await state.bleCommand.writeValue(bytes);
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        const ack = decodeValue(await state.bleAck.readValue());
+        try { const candidate = JSON.parse(ack); if (candidate.id === command.id) return candidate; } catch {}
+      }
+      return null;
+    });
+  }
+  async function syncBleClock() {
+    if (!state.bleConnected) return;
+    const command = {
+      id: crypto.randomUUID(), action: 'time',
+      payload: { epoch: Math.floor(Date.now() / 1000) }, key: getBleKey()
+    };
+    const result = await exchangeBleCommand(command);
+    if (result && /Senha do Bluetooth incorreta/i.test(result.error || '')) state.bleKey = '';
+    if (!result || !result.ok) throw new Error(result?.error || 'A ESP32 não confirmou o ajuste do relógio.');
+    await readBleStatus();
+    if (state.bleData?.timeSynced !== true) throw new Error('O relógio continua sem confirmação na ESP32.');
+    toast('Relógio da ESP32 sincronizado pelo celular.');
+  }
   function parseLive(text) {
     const parts = String(text || '').split('|');
     if (parts.length < 4) return null;
     return { time: parts[0], temp: parts[1] === '--' ? null : Number(parts[1]), hum: parts[2] === '--' ? null : Number(parts[2]), rev: parts[3] };
   }
-  const decodeValue = value => new TextDecoder().decode(value.buffer);
+  const decodeValue = value => new TextDecoder().decode(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
   async function bleAttach(device) {
     const server = await device.gatt.connect(); const service = await server.getPrimaryService(BLE_SERVICE);
     state.bleStatus = await service.getCharacteristic(BLE_STATUS); state.bleCommand = await service.getCharacteristic(BLE_COMMAND); state.bleAck = await service.getCharacteristic(BLE_ACK);
     state.bleSchedule = await service.getCharacteristic(BLE_SCHEDULE).catch(() => null); state.bleLive = await service.getCharacteristic(BLE_LIVE).catch(() => null);
     state.bleConnected = true; state.bleRev = null; state.bleData = null; state.bleFailures = 0; state.bleReading = false;
     safeText('bleState', 'Conectado'); safeText('diagBle', device.name || 'Conectado'); $('bleConnect').textContent = 'Desconectar Bluetooth';
-    clearInterval(state.refreshTimer); await readBleStatus(); clearInterval(state.bleRefreshTimer); state.bleRefreshTimer = setInterval(readBleStatus, BLE_POLL_MS);
+    clearInterval(state.refreshTimer);
+    await readBleStatus();
+    if (state.bleConnected && state.bleData?.timeSynced !== true) {
+      try { await syncBleClock(); }
+      catch (error) { toast(`Bluetooth conectado, mas o relógio não foi sincronizado: ${error.message}`, true); }
+    }
+    clearInterval(state.bleRefreshTimer); state.bleRefreshTimer = setInterval(readBleStatus, BLE_POLL_MS);
   }
   // Se o Bluetooth cair sozinho (distância, ruído, queda de tensão), tenta reconectar sem pedir de novo o dispositivo.
   async function bleReconnect(device) {

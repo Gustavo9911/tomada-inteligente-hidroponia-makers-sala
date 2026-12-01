@@ -64,7 +64,7 @@ Telemetria de 15 s determina o status online do painel (limite de frescor de 45 
 
 ## BLE e compatibilidade
 
-O painel hospedado em HTTPS tenta Web Bluetooth quando o navegador disponibiliza `navigator.bluetooth`. Se ausente, o controle indica a limitação; não finge conexão. Android Chrome/Edge são os candidatos usuais, mas o suporte depende do SO e da versão do navegador. O painel HTTP local em endereço privado pode não ser contexto seguro: use um app BLE com o protocolo documentado no README principal.
+O painel hospedado em HTTPS tenta Web Bluetooth quando o navegador disponibiliza `navigator.bluetooth`. Se ausente, o controle indica a limitação; não finge conexão. Android Chrome/Edge são os candidatos usuais, mas o suporte depende do SO e da versão do navegador. O painel HTTP local em endereço privado pode não ser contexto seguro: use um app BLE com o protocolo documentado no README principal. Ao conectar por BLE, se `timeSynced` estiver falso, o painel pede a senha BLE e envia o horário UTC do celular para o comando autenticado `time`; a ESP32 continua aplicando o fuso BRT (UTC−3). Se o comando ou a confirmação falhar, o painel avisa e a agenda permanece sem rodar até uma sincronização válida via NTP ou BLE.
 
 ## Custos, limites e renovação
 
